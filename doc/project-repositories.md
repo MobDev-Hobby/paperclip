@@ -107,3 +107,23 @@ forty persisted repos, mobile scrolling, removal/save/reload, legacy URL editing
 and rejection without a partial project. Provider discovery is simulated in the
 picker rejection test. GitHub network and popup behavior use deterministic fixtures
 in integration/component tests; the suite does not authorize a real GitHub account.
+
+## GitLab.com repository catalog
+
+The self-hosted GitLab catalog is scoped to one Paperclip company and one GitLab
+group, including subgroups. An instance administrator can search it from the
+Create project dialog. The server rechecks the selected repository and clones
+its default branch into a new, private workspace before committing the project.
+
+Set these variables in the Paperclip server environment:
+
+- `PAPERCLIP_GITLAB_COMPANY_ID` — the company UUID.
+- `PAPERCLIP_GITLAB_GROUP` — the GitLab.com group namespace.
+- `PAPERCLIP_GITLAB_TOKEN_FILE` — an absolute path to an owner-only file containing
+  a GitLab credential with `read_api` and `read_repository`.
+- `PAPERCLIP_GITLAB_CLONE_ROOT` — an absolute, operator-controlled directory for
+  new local working copies.
+
+The clone requires outbound access to GitLab.com. The temporary authentication
+helper is removed after cloning, and the origin is stored without credentials.
+Agents need their own GitLab authorization for subsequent network operations.

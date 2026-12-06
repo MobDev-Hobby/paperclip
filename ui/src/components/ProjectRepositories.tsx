@@ -32,7 +32,12 @@ export function ProjectRepositories({ project }: { project: Project }) {
   });
   return <section aria-label="Repositories" className="flex min-w-0 flex-col gap-4 py-4">
     <ProjectRepositoryInput companyId={project.companyId} selected={draft ?? saved} onChange={(repos) => { setDraft(repos); save.reset(); }} onConnect={() => setConnecting(true)} disabled={save.isPending} />
-    {project.workspaces.filter((workspace) => workspace.repoUrl && !workspace.metadata?.githubRepositoryId).map((workspace) => <LegacyProjectRepository key={workspace.id} workspace={workspace} projectRef={project.urlKey} />)}
+    {project.workspaces.filter(workspace => workspace.repoUrl && workspace.metadata?.gitlabProjectId).map(workspace =>
+      <div key={workspace.id} className="flex min-w-0 flex-col gap-1 rounded-md border border-border px-3 py-2">
+        <span className="text-sm font-medium">{workspace.name}</span>
+        <span className="break-all text-xs text-muted-foreground">GitLab · {workspace.defaultRef ?? workspace.repoRef} · {workspace.repoUrl}</span>
+      </div>)}
+    {project.workspaces.filter((workspace) => workspace.repoUrl && !workspace.metadata?.githubRepositoryId && !workspace.metadata?.gitlabProjectId).map((workspace) => <LegacyProjectRepository key={workspace.id} workspace={workspace} projectRef={project.urlKey} />)}
     <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-4">
       {save.status === "error" && <p role="alert" className="mr-auto text-sm text-destructive">{describeError(save.error).body}</p>}
       {save.isSuccess && <span role="status" className="mr-auto text-sm text-muted-foreground">Changes saved</span>}

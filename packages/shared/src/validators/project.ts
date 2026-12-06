@@ -133,6 +133,7 @@ export const createProjectSchema = z.object({
   workspace: createProjectWorkspaceSchema.optional(),
   repositoryIds: z.array(z.string().regex(/^\d+$/)).optional(),
   repositoryUrls: z.array(z.string().url().max(2000)).max(100).optional(),
+  gitlabRepositoryId: z.string().regex(/^[1-9]\d{0,15}$/).optional(),
 });
 
 export type CreateProject = z.infer<typeof createProjectSchema>;

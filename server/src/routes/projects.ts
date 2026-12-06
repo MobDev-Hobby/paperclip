@@ -3,6 +3,7 @@ import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } f
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
 import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
+import { cloneGitlabProject, gitlabProjectConfig, listGitlabProjects } from "../services/gitlab-project-repositories.js";
 import { and, eq, sql } from "drizzle-orm";
 import { activityLog } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
@@ -301,6 +302,20 @@ export function projectRoutes(db: Db) {
     res.json(await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted));
   });
 
+  function canUseGitlabCatalog(req: Request) {
+    return req.actor.type === "board" && (req.actor.isInstanceAdmin || req.actor.source === "local_implicit");
+  }
+
+  router.get("/companies/:companyId/gitlab-project-repositories", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const config = canUseGitlabCatalog(req) ? gitlabProjectConfig(companyId) : null;
+    if (!config) { res.json({ enabled: false, repositories: [], hasNextPage: false }); return; }
+    const query = z.object({ search: z.string().max(100).default(""), page: z.coerce.number().int().min(1).max(1000).default(1) }).safeParse(req.query);
+    if (!query.success) throw unprocessable("Invalid GitLab search or page");
+    res.json({ enabled: true, ...await listGitlabProjects(config, query.data.search, query.data.page) });
+  });
+
   router.get("/projects/:id/git-authorization", async (req, res) => {
     assertBoard(req);
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
@@ -398,7 +413,7 @@ export function projectRoutes(db: Db) {
       expectedStorageProviderPluginId?: string | null;
     };
 
-    const { workspace, repositoryIds, repositoryUrls, idempotencyKey, environmentId, expectedStorageProviderPluginId, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; repositoryUrls?: string[] };
+    const { workspace, repositoryIds, repositoryUrls, gitlabRepositoryId, idempotencyKey, environmentId, expectedStorageProviderPluginId, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; repositoryUrls?: string[]; gitlabRepositoryId?: string };
     const receiptOnly = req.get("X-Paperclip-Receipt-Only") === "true";
     if (receiptOnly && !idempotencyKey) throw unprocessable("Project receipt recovery requires an idempotency key");
     projectData.privacyOwnerUserId = req.actor.type === "board" ? req.actor.userId ?? null : req.actor.type === "agent" ? req.actor.onBehalfOfUserId ?? null : null;
@@ -423,11 +438,21 @@ export function projectRoutes(db: Db) {
     const configurationWarnings = projectData.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), projectData.env, "env") : [];
     if (workspace && (repositoryIds || repositoryUrls)) throw unprocessable("Use either workspace or repositoryIds/repositoryUrls when creating a project");
+    if (gitlabRepositoryId && (workspace || repositoryIds?.length || repositoryUrls?.length)) {
+      throw unprocessable("Choose a GitLab repository or another workspace source.");
+    }
+    const gitlab = gitlabRepositoryId && canUseGitlabCatalog(req) ? gitlabProjectConfig(companyId) : null;
+    if (gitlabRepositoryId && !gitlab) throw forbidden("The GitLab repository catalog is unavailable.");
+    if (gitlabRepositoryId) {
+      if (expectedStorageProviderPluginId) throw unprocessable("GitLab checkouts require local workspace storage.");
+      projectData.visibility = "private";
+    }
     const urlRepositories = (repositoryUrls ?? []).map(normalizeProjectRepositoryUrl);
     const repositories = repositoryIds ? await selectedRepositories(req, companyId, repositoryIds) : null;
     const actor = getActorInfo(req);
-    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls, environmentId, expectedStorageProviderPluginId })).digest("hex");
+    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls, gitlabRepositoryId, environmentId, expectedStorageProviderPluginId })).digest("hex");
     const receiptKey = idempotencyKey ? `project:${companyId}:${actor.actorId}:${runContext?.issue.id ?? "board"}:${idempotencyKey}` : null;
+    let discardClone: (() => Promise<void>) | undefined;
     const result = await db.transaction(async (tx) => {
       if (receiptKey) {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${receiptKey}, 0))`);
@@ -487,8 +512,11 @@ export function projectRoutes(db: Db) {
         await service.createWorkspace(project.id, { name: repo.fullName, repoUrl: repo.url });
         registeredUrls.push(repo);
       }
-      const createdWorkspace = workspace ? await service.createWorkspace(project.id, workspace) : null;
-      if (workspace && !createdWorkspace) throw unprocessable("Invalid project workspace payload");
+      const clone = gitlab && gitlabRepositoryId ? await cloneGitlabProject(gitlab, gitlabRepositoryId) : null;
+      discardClone = clone?.discard;
+      const workspaceInput = clone?.workspace ?? workspace;
+      const createdWorkspace = workspaceInput ? await service.createWorkspace(project.id, workspaceInput) : null;
+      if (workspaceInput && !createdWorkspace) throw unprocessable("Invalid project workspace payload");
       const hydrated = await service.getById(project.id);
       const activity = await persistActivity(tx as unknown as Db, {
         companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
@@ -506,6 +534,9 @@ export function projectRoutes(db: Db) {
         },
       });
       return { project: hydrated ?? project, publication: activity.publication, duplicate: false };
+    }).catch(async (error: unknown) => {
+      await discardClone?.().catch(() => {});
+      throw error;
     });
     if (!result) { res.status(204).end(); return; }
     if (result.publication) publishActivity(result.publication);
