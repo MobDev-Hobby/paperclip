@@ -69,13 +69,15 @@ export async function cloneGitlabProject(config: Config, id: string) {
   const repo = projectSchema.parse(await request(config, "projects/" + encodeURIComponent(id)));
   if (String(repo.id) !== id || !eligible(config, repo)) throw forbidden("GitLab repository is outside the configured project catalog.");
   const token = await readToken(config);
-  await mkdir(config.root, { recursive: true, mode: 0o700 });
-  const root = await mkdtemp(path.join(config.root, "gitlab-"));
-  const cwd = path.join(root, "checkout");
-  const askpass = path.join(root, "git-askpass");
-  const url = gitlabOrigin + "/" + repo.path_with_namespace + ".git";
-  const discard = () => rm(root, { recursive: true, force: true });
+  let directory: string | undefined;
   try {
+    await mkdir(config.root, { recursive: true, mode: 0o700 });
+    const root = await mkdtemp(path.join(config.root, "gitlab-"));
+    directory = root;
+    const cwd = path.join(root, "checkout");
+    const askpass = path.join(root, "git-askpass");
+    const url = gitlabOrigin + "/" + repo.path_with_namespace + ".git";
+    const discard = () => rm(root, { recursive: true, force: true });
     await writeFile(askpass, '#!/bin/sh\ncase "$1" in\n  *Username*) printf "%s\\n" oauth2 ;;\n  *Password*) printf "%s\\n" "$PAPERCLIP_GITLAB_CLONE_TOKEN" ;;\n  *) exit 1 ;;\nesac\n', { mode: 0o700, flag: "wx" });
     await chmod(askpass, 0o700);
     await exec("git", ["-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
@@ -91,7 +93,7 @@ export async function cloneGitlabProject(config: Config, id: string) {
       repoRef: repo.default_branch, sourceType: "local_path" as const, isPrimary: true,
       metadata: { gitlabProjectId: id } }, discard };
   } catch {
-    await discard();
+    if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
     throw unprocessable("Could not clone the GitLab repository on the Paperclip host. Check repository access and the default branch.");
   }
 }

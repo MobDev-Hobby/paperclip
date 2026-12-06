@@ -60,6 +60,12 @@ describe("GitLab project repositories", () => {
     await expect(readFile(path.join(path.dirname(result.workspace.cwd), "git-askpass"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("reports an invalid clone root as a clone error", async () => {
+    fetchMock.mockResolvedValue(Response.json(repository));
+    await expect(cloneGitlabProject({ ...config, root: config.tokenFile }, "42")).rejects.toThrow("Could not clone");
+    expect(git).not.toHaveBeenCalled();
+  });
+
   it("removes a failed clone and does not surface process output", async () => {
     fetchMock.mockResolvedValue(Response.json(repository));
     git.mockImplementation((_command, _args, _options, callback) => callback(new Error("untrusted subprocess diagnostics")));

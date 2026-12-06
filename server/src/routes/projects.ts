@@ -452,7 +452,25 @@ export function projectRoutes(db: Db) {
     const actor = getActorInfo(req);
     const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls, gitlabRepositoryId, environmentId, expectedStorageProviderPluginId })).digest("hex");
     const receiptKey = idempotencyKey ? `project:${companyId}:${actor.actorId}:${runContext?.issue.id ?? "board"}:${idempotencyKey}` : null;
-    let discardClone: (() => Promise<void>) | undefined;
+    const findProjectReceipt = async (database: Db) => {
+      if (!receiptKey) return null;
+      const [prior] = await database.select().from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.action, "project.created"),
+        sql`${activityLog.details}->>'idempotencyKey' = ${receiptKey}`,
+      ));
+      if (!prior) return null;
+      if (prior.details?.fingerprint !== fingerprint) throw conflict("Project idempotency key was used with different inputs");
+      const project = await projectService(database).getById(prior.entityId);
+      if (!project) throw conflict("Previously created project is no longer available");
+      return project;
+    };
+    // A GitLab selection is board-only. Replaying its receipt requires no new
+    // provider access, and the locked transaction still handles concurrent creates.
+    if (gitlab && receiptKey) {
+      const project = await findProjectReceipt(db);
+      if (project) { res.status(200).json(project); return; }
+    }
+    const clone = gitlab && gitlabRepositoryId && !receiptOnly ? await cloneGitlabProject(gitlab, gitlabRepositoryId) : null;
     const result = await db.transaction(async (tx) => {
       if (receiptKey) {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${receiptKey}, 0))`);
@@ -481,18 +499,8 @@ export function projectRoutes(db: Db) {
         });
       }
       if (receiptOnly && runContext && !museActor) await projectToolContext(tx as unknown as Db, req.actor, true);
-      if (receiptKey) {
-        const [prior] = await tx.select().from(activityLog).where(and(
-          eq(activityLog.companyId, companyId), eq(activityLog.action, "project.created"),
-          sql`${activityLog.details}->>'idempotencyKey' = ${receiptKey}`,
-        ));
-        if (prior) {
-          if (prior.details?.fingerprint !== fingerprint) throw conflict("Project idempotency key was used with different inputs");
-          const project = await projectService(tx as unknown as Db).getById(prior.entityId);
-          if (!project) throw conflict("Previously created project is no longer available");
-          return { project, publication: null, duplicate: true };
-        }
-      }
+      const existingReceipt = await findProjectReceipt(tx as unknown as Db);
+      if (existingReceipt) return { project: existingReceipt, publication: null, duplicate: true };
       if (receiptOnly) return null;
       if (runContext && !museActor) await projectToolContext(tx as unknown as Db, req.actor, true);
       const service = projectService(tx as unknown as Db);
@@ -512,8 +520,6 @@ export function projectRoutes(db: Db) {
         await service.createWorkspace(project.id, { name: repo.fullName, repoUrl: repo.url });
         registeredUrls.push(repo);
       }
-      const clone = gitlab && gitlabRepositoryId ? await cloneGitlabProject(gitlab, gitlabRepositoryId) : null;
-      discardClone = clone?.discard;
       const workspaceInput = clone?.workspace ?? workspace;
       const createdWorkspace = workspaceInput ? await service.createWorkspace(project.id, workspaceInput) : null;
       if (workspaceInput && !createdWorkspace) throw unprocessable("Invalid project workspace payload");
@@ -535,13 +541,17 @@ export function projectRoutes(db: Db) {
       });
       return { project: hydrated ?? project, publication: activity.publication, duplicate: false };
     }).catch(async (error: unknown) => {
-      await discardClone?.().catch(() => {});
+      await clone?.discard().catch(() => {});
       throw error;
     });
     if (!result) { res.status(204).end(); return; }
     if (result.publication) publishActivity(result.publication);
     if (result.project.env) await secretsSvc.syncEnvBindingsForTarget?.(companyId, { targetType: "project", targetId: result.project.id }, result.project.env);
-    if (result.duplicate) { res.status(200).json(result.project); return; }
+    if (result.duplicate) {
+      await clone?.discard();
+      res.status(200).json(result.project);
+      return;
+    }
     const telemetryClient = getTelemetryClient();
     if (telemetryClient) {
       trackProjectCreated(telemetryClient);
