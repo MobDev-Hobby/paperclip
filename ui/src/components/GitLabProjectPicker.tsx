@@ -18,9 +18,10 @@ export function GitLabProjectPicker({ companyId, selected, onChange, disabled }:
     queryKey: ["gitlab-project-repositories", companyId, search, page],
     queryFn: () => projectsApi.gitlabRepositoryOptions(companyId, search, page),
     enabled: open,
-    retry: false,
     refetchOnWindowFocus: "always",
   });
+  const repositories = catalog.data?.repositories ?? [];
+
   async function connectGitLab() {
     setConnectError(false);
     const tab = window.open("about:blank", "_blank");
@@ -50,41 +51,40 @@ export function GitLabProjectPicker({ companyId, selected, onChange, disabled }:
       <legend className="text-sm font-medium">GitLab repositories</legend>
       {catalog.data?.enabled === false
         ? <p role="status" className="text-sm text-muted-foreground">The GitLab catalog is unavailable. Ask an administrator to configure repository access.</p>
-        : catalog.data?.connectRequired || catalog.isError
-          ? <>
-            <p role="status" className="text-sm text-muted-foreground">
-              {catalog.isError ? "GitLab repositories could not be loaded." : "Authorize GitLab in a separate tab, then return here."}
-            </p>
-            {(catalog.data?.connectRequired || catalog.data?.oauthEnabled) && (
-              <Button type="button" variant="outline" disabled={connect.isPending} onClick={() => void connectGitLab()}>
-                {connect.isPending ? "Opening GitLab…" : "Connect GitLab"}
-              </Button>
-            )}
-            <Button type="button" variant="ghost" disabled={catalog.isFetching} onClick={() => void catalog.refetch()}>
-              Refresh GitLab access
-            </Button>
-            {connectError && <p role="alert" className="text-sm text-destructive">Could not open GitLab authorization. Allow pop-ups for Paperclip and try again.</p>}
-          </>
-          : <>
+        : catalog.data?.connectRequired
+          ? <p role="status" className="text-sm text-muted-foreground">Authorize GitLab in a separate tab, then return here.</p>
+          : catalog.data && <>
           <div className="flex gap-2">
             <input type="search" aria-label="Search GitLab repositories" maxLength={100} value={input} onChange={event => setInput(event.target.value)}
               onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); setPage(1); setSearch(input.trim()); } }}
               className="min-w-0 flex-1 rounded-md border border-input px-2 text-sm" />
             <Button type="button" variant="outline" onClick={() => { setPage(1); setSearch(input.trim()); }}>Search</Button>
           </div>
-          {catalog.isPending && <p role="status" className="text-sm text-muted-foreground">Loading GitLab repositories…</p>}
-          {catalog.data && <NativeSelect aria-label="GitLab repository" value="" onChange={event => {
-            const repo = catalog.data?.repositories.find(item => item.id === event.target.value);
+          <NativeSelect aria-label="GitLab repository" value="" onChange={event => {
+            const repo = repositories.find(item => item.id === event.target.value);
             if (repo) { setSelection(repo); onChange(repo.id); }
           }}>
-            <option value="" disabled>{catalog.data.repositories.length ? "Choose a repository" : "No repositories on this page"}</option>
-            {catalog.data.repositories.map(repo => <option key={repo.id} value={repo.id}>{repo.fullName} · {repo.defaultBranch}</option>)}
-          </NativeSelect>}
+            <option value="" disabled>{repositories.length ? "Choose a repository" : "No repositories on this page"}</option>
+            {repositories.map(repo => <option key={repo.id} value={repo.id}>{repo.fullName} · {repo.defaultBranch}</option>)}
+          </NativeSelect>
           <div className="flex gap-2">
             {page > 1 && <Button type="button" variant="ghost" onClick={() => setPage(value => value - 1)}>Previous page</Button>}
             {catalog.data?.hasNextPage && page < 1000 && <Button type="button" variant="ghost" onClick={() => setPage(value => value + 1)}>Next page</Button>}
           </div>
         </>}
+      {!catalog.data && catalog.isPending && <p role="status" className="text-sm text-muted-foreground">Loading GitLab repositories…</p>}
+      {catalog.error && <p role="alert" className="text-sm text-destructive">GitLab repositories could not be loaded. Try restoring access or refreshing the list.</p>}
+      {(catalog.data?.connectRequired || (catalog.error && catalog.data?.oauthEnabled)) && (
+        <Button type="button" variant="outline" disabled={connect.isPending} onClick={() => void connectGitLab()}>
+          {connect.isPending ? "Opening GitLab…" : "Connect GitLab"}
+        </Button>
+      )}
+      {(catalog.data?.connectRequired || catalog.error) && (
+        <Button type="button" variant="ghost" disabled={catalog.isFetching} onClick={() => void catalog.refetch()}>
+          Refresh GitLab access
+        </Button>
+      )}
+      {connectError && <p role="alert" className="text-sm text-destructive">Could not open GitLab authorization. Allow pop-ups for Paperclip and try again.</p>}
       <Button type="button" variant="ghost" className="self-start" onClick={() => setOpen(false)}>Close GitLab picker</Button>
     </fieldset>
   );
