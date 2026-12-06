@@ -91,9 +91,11 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
           {environmentView.kind === "error" && <QueryErrorState error={environmentView.error} size="inline" action="load project environments"
             className="mb-3" onRetry={environmentView.retry} retrying={environmentView.isFetching} />}
           {options?.error && !selectedGroup && <p role="alert" className="mb-3 text-sm text-destructive">{options.error}</p>}
-          {!gitlab && <ProjectRepositoryInput companyId={companyId} selected={repos} onChange={setRepos} onConnect={() => setConnecting(true)} disabled={create.isPending} />}
-          {!repos.length && !selectedGroup?.storageProviderPluginId &&
-            <GitLabProjectPicker companyId={companyId} selected={gitlab} onChange={setGitlab} disabled={create.isPending} />}
+          <div className="grid gap-2">
+            {!gitlab && <ProjectRepositoryInput companyId={companyId} selected={repos} onChange={setRepos} onConnect={() => setConnecting(true)} disabled={create.isPending} compactSourceButton={!selectedGroup?.storageProviderPluginId} />}
+            {!repos.length && !selectedGroup?.storageProviderPluginId &&
+              <GitLabProjectPicker companyId={companyId} selected={gitlab} onChange={setGitlab} disabled={create.isPending} />}
+          </div>
         </div>
         {create.status === "error" && <p role="alert" className="px-5 pt-3 text-sm text-destructive">{describeError(create.error).body}</p>}
         <div className="flex shrink-0 justify-between gap-2 px-5 py-5">

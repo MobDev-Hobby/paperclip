@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { GitFork } from "lucide-react";
 import { projectsApi } from "@/api/projects";
 import { Button } from "./ui/button";
 import { NativeSelect } from "./ui/select";
@@ -45,7 +46,11 @@ export function GitLabProjectPicker({ companyId, selected, onChange, disabled }:
       <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => onChange(null)}>Remove GitLab repo</Button>
     </div>
   );
-  if (!open) return <Button type="button" variant="outline" className="my-2" disabled={disabled} onClick={() => setOpen(true)}>Add GitLab repo</Button>;
+  if (!open) return (
+    <Button type="button" variant="outline" className="w-full justify-start" disabled={disabled} onClick={() => setOpen(true)}>
+      <GitFork className="size-4" aria-hidden="true" />Add GitLab repo
+    </Button>
+  );
   return (
     <fieldset disabled={disabled} className="flex min-w-0 flex-col gap-2 py-2">
       <legend className="text-sm font-medium">GitLab repositories</legend>
