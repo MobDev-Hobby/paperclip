@@ -127,3 +127,24 @@ Set these variables in the Paperclip server environment:
 The clone requires outbound access to GitLab.com. The temporary authentication
 helper is removed after cloning, and the origin is stored without credentials.
 Agents need their own GitLab authorization for subsequent network operations.
+
+### Connect GitLab with OAuth
+
+Register a GitLab.com OAuth application with **Confidential** turned off and
+the `read_api` and `read_repository` scopes. The registered redirect URI
+must match the Paperclip base URL followed by
+`/api/companies/gitlab-oauth/callback` exactly. Use HTTPS or an HTTP loopback
+URL through a local tunnel.
+
+Set `PAPERCLIP_GITLAB_OAUTH_CLIENT_ID` to the application's ID and
+`PAPERCLIP_GITLAB_OAUTH_REDIRECT_URI` to that full redirect URI on the
+Paperclip host. The company, group and clone root settings still apply.
+OAuth configuration takes precedence over the token file.
+
+In an authenticated Paperclip board session, open **Create project**, choose
+**Add GitLab repo**, then **Connect GitLab**. After approving access in GitLab,
+return to the Paperclip tab. OAuth grants are per Paperclip user and company,
+encrypted with the instance key, and kept under the configured clone root.
+Keep that directory private and available to the same Paperclip process across
+restarts. This local workspace integration uses a single Paperclip process for
+pending redirects and token refresh.

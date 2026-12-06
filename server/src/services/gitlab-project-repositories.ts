@@ -6,7 +6,7 @@ import { z } from "zod";
 import { forbidden, unprocessable } from "../errors.js";
 
 const exec = promisify(execFile);
-const gitlabOrigin = "https://gitlab.com";
+import { gitlabOAuthConfig, gitlabOrigin } from "./gitlab-project-oauth.js";
 const namespacePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]*(\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
 const projectSchema = z.object({
   id: z.number().int().positive().safe(),
@@ -20,24 +20,36 @@ export function gitlabProjectConfig(companyId: string) {
   const { PAPERCLIP_GITLAB_COMPANY_ID, PAPERCLIP_GITLAB_GROUP: group,
     PAPERCLIP_GITLAB_TOKEN_FILE: tokenFile, PAPERCLIP_GITLAB_CLONE_ROOT: root } = process.env;
   if (PAPERCLIP_GITLAB_COMPANY_ID !== companyId || !group || !namespacePattern.test(group)
-      || !tokenFile || !path.isAbsolute(tokenFile) || !root || !path.isAbsolute(root)) return null;
-  return { group, tokenFile, root };
+      || !root || !path.isAbsolute(root)) return null;
+  if (process.env.PAPERCLIP_GITLAB_OAUTH_CLIENT_ID || process.env.PAPERCLIP_GITLAB_OAUTH_REDIRECT_URI) {
+    const oauth = gitlabOAuthConfig(root);
+    return oauth ? { group, root, oauth } : null;
+  }
+  return tokenFile && path.isAbsolute(tokenFile) ? { group, tokenFile, root } : null;
 }
-type Config = NonNullable<ReturnType<typeof gitlabProjectConfig>>;
+type Config = { group: string; root: string } & (
+  { tokenFile: string } | { oauthToken: string }
+);
 
-async function readToken(config: Config) {
-  const info = await stat(config.tokenFile).catch(() => null);
+async function readCredential(config: Config): Promise<{ token: string; headers: HeadersInit }> {
+  if ("oauthToken" in config) return { token: config.oauthToken, headers: { Authorization: "Bearer " + config.oauthToken } };
+  const token = await readToken(config.tokenFile);
+  return { token, headers: { "PRIVATE-TOKEN": token } };
+}
+
+async function readToken(tokenFile: string) {
+  const info = await stat(tokenFile).catch(() => null);
   if (!info?.isFile() || (info.mode & 0o077) !== 0) {
     throw unprocessable("Configure a readable, owner-only GitLab token file on the Paperclip host.");
   }
-  const token = (await readFile(config.tokenFile, "utf8")).trim();
+  const token = (await readFile(tokenFile, "utf8")).trim();
   if (!token || /\s/.test(token)) throw unprocessable("The configured GitLab token is invalid.");
   return token;
 }
 
-async function request(config: Config, pathname: string) {
+async function request(headers: HeadersInit, pathname: string) {
   const response = await fetch(new URL("/api/v4/" + pathname, gitlabOrigin), {
-    headers: { "PRIVATE-TOKEN": await readToken(config) },
+    headers,
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
   }).catch(() => null);
@@ -55,7 +67,8 @@ export async function listGitlabProjects(config: Config, search: string, page: n
     include_subgroups: "true", with_shared: "false", archived: "false",
     order_by: "path", sort: "asc", per_page: "30", page: String(page), search,
   });
-  const result = z.array(projectSchema).parse(await request(config, "groups/" + encodeURIComponent(config.group) + "/projects?" + query));
+  const { headers } = await readCredential(config);
+  const result = z.array(projectSchema).parse(await request(headers, "groups/" + encodeURIComponent(config.group) + "/projects?" + query));
   return {
     repositories: result.filter(repo => eligible(config, repo)).map(repo => ({
       id: String(repo.id), fullName: repo.path_with_namespace, defaultBranch: repo.default_branch!,
@@ -66,9 +79,9 @@ export async function listGitlabProjects(config: Config, search: string, page: n
 }
 
 export async function cloneGitlabProject(config: Config, id: string) {
-  const repo = projectSchema.parse(await request(config, "projects/" + encodeURIComponent(id)));
+  const { token, headers } = await readCredential(config);
+  const repo = projectSchema.parse(await request(headers, "projects/" + encodeURIComponent(id)));
   if (String(repo.id) !== id || !eligible(config, repo)) throw forbidden("GitLab repository is outside the configured project catalog.");
-  const token = await readToken(config);
   let directory: string | undefined;
   try {
     await mkdir(config.root, { recursive: true, mode: 0o700 });

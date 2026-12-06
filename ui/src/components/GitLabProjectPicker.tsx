@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { projectsApi } from "@/api/projects";
 import { Button } from "./ui/button";
 import { NativeSelect } from "./ui/select";
@@ -12,12 +12,32 @@ export function GitLabProjectPicker({ companyId, selected, onChange, disabled }:
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
   const [selection, setSelection] = useState<{ fullName: string; defaultBranch: string } | null>(null);
+  const [connectError, setConnectError] = useState(false);
+  const connect = useMutation({ mutationFn: () => projectsApi.startGitLabOAuth(companyId) });
   const catalog = useQuery({
     queryKey: ["gitlab-project-repositories", companyId, search, page],
     queryFn: () => projectsApi.gitlabRepositoryOptions(companyId, search, page),
     enabled: open,
     retry: false,
+    refetchOnWindowFocus: "always",
   });
+  async function connectGitLab() {
+    setConnectError(false);
+    const tab = window.open("about:blank", "_blank");
+    if (!tab) {
+      setConnectError(true);
+      return;
+    }
+    tab.opener = null;
+    try {
+      const { url } = await connect.mutateAsync();
+      tab.location.href = url;
+    } catch {
+      tab.close();
+      setConnectError(true);
+    }
+  }
+
   if (selected && selection) return (
     <div className="flex flex-wrap items-center gap-2 py-2 text-sm">
       <span className="min-w-0 break-all">{selection.fullName} · {selection.defaultBranch}</span>
@@ -30,7 +50,22 @@ export function GitLabProjectPicker({ companyId, selected, onChange, disabled }:
       <legend className="text-sm font-medium">GitLab repositories</legend>
       {catalog.data?.enabled === false
         ? <p role="status" className="text-sm text-muted-foreground">The GitLab catalog is unavailable. Ask an administrator to configure repository access.</p>
-        : <>
+        : catalog.data?.connectRequired || catalog.isError
+          ? <>
+            <p role="status" className="text-sm text-muted-foreground">
+              {catalog.isError ? "GitLab repositories could not be loaded." : "Authorize GitLab in a separate tab, then return here."}
+            </p>
+            {(catalog.data?.connectRequired || catalog.data?.oauthEnabled) && (
+              <Button type="button" variant="outline" disabled={connect.isPending} onClick={() => void connectGitLab()}>
+                {connect.isPending ? "Opening GitLab…" : "Connect GitLab"}
+              </Button>
+            )}
+            <Button type="button" variant="ghost" disabled={catalog.isFetching} onClick={() => void catalog.refetch()}>
+              Refresh GitLab access
+            </Button>
+            {connectError && <p role="alert" className="text-sm text-destructive">Could not open GitLab authorization. Allow pop-ups for Paperclip and try again.</p>}
+          </>
+          : <>
           <div className="flex gap-2">
             <input type="search" aria-label="Search GitLab repositories" maxLength={100} value={input} onChange={event => setInput(event.target.value)}
               onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); setPage(1); setSearch(input.trim()); } }}
@@ -38,7 +73,6 @@ export function GitLabProjectPicker({ companyId, selected, onChange, disabled }:
             <Button type="button" variant="outline" onClick={() => { setPage(1); setSearch(input.trim()); }}>Search</Button>
           </div>
           {catalog.isPending && <p role="status" className="text-sm text-muted-foreground">Loading GitLab repositories…</p>}
-          {catalog.isError && <p role="alert" className="text-sm text-destructive">GitLab repositories could not be loaded. Check GitLab access and try again.</p>}
           {catalog.data && <NativeSelect aria-label="GitLab repository" value="" onChange={event => {
             const repo = catalog.data?.repositories.find(item => item.id === event.target.value);
             if (repo) { setSelection(repo); onChange(repo.id); }

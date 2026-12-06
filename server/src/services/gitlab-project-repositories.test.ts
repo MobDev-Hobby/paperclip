@@ -40,6 +40,13 @@ describe("GitLab project repositories", () => {
     expect(options.redirect).toBe("error");
   });
 
+  it("uses the connected GitLab user's bearer token for repository reads", async () => {
+    fetchMock.mockResolvedValue(Response.json([repository]));
+    await listGitlabProjects({ group: config.group, root: directory, oauthToken: "fixture-oauth" }, "", 1);
+    const options = fetchMock.mock.calls[0]![1];
+    expect(options.headers).toEqual({ Authorization: "Bearer fixture-oauth" });
+  });
+
   it("rechecks the namespace before cloning", async () => {
     fetchMock.mockResolvedValue(Response.json({ ...repository, path_with_namespace: "outside/project" }));
     await expect(cloneGitlabProject(config, "42")).rejects.toThrow("outside the configured project catalog");

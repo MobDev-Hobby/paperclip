@@ -4,6 +4,7 @@ import { projectGitAuthorizationService } from "../services/project-git-authoriz
 import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
 import { cloneGitlabProject, gitlabProjectConfig, listGitlabProjects } from "../services/gitlab-project-repositories.js";
+import { gitlabOAuthCallback, gitlabProjectOAuth } from "../services/gitlab-project-oauth.js";
 import { and, eq, sql } from "drizzle-orm";
 import { activityLog } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
@@ -36,7 +37,7 @@ import type { WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } fr
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, workspaceOperationService } from "../services/index.js";
-import { conflict, forbidden, unprocessable } from "../errors.js";
+import { HttpError, conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
@@ -306,14 +307,87 @@ export function projectRoutes(db: Db) {
     return req.actor.type === "board" && (req.actor.isInstanceAdmin || req.actor.source === "local_implicit");
   }
 
+  const gitlabOAuth = gitlabProjectOAuth();
+  function gitlabOAuthUser(req: Request) {
+    return canUseGitlabCatalog(req) && req.actor.source === "session" ? req.actor.userId : null;
+  }
+
+  async function gitlabCatalogCredential(
+    req: Request, companyId: string, config: NonNullable<ReturnType<typeof gitlabProjectConfig>>,
+  ) {
+    if (!config.oauth) return config;
+    const userId = gitlabOAuthUser(req);
+    if (!userId) return null;
+    const oauthToken = await gitlabOAuth.accessToken(config.oauth, { companyId, userId });
+    return oauthToken ? { group: config.group, root: config.root, oauthToken } : null;
+  }
+
+  router.post("/companies/:companyId/gitlab-oauth/start", (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const userId = gitlabOAuthUser(req);
+    const config = gitlabProjectConfig(companyId);
+    if (!userId || !config?.oauth) throw forbidden("GitLab OAuth is unavailable for this session.");
+    res.set("Cache-Control", "no-store").json({ url: gitlabOAuth.start(config.oauth, { companyId, userId }) });
+  });
+
+  router.get(gitlabOAuthCallback, async (req, res) => {
+    res.set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+    const userId = gitlabOAuthUser(req);
+    const callback = z.object({
+      state: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+      code: z.string().min(1).max(2048).optional(),
+      error: z.string().max(256).optional(),
+    }).safeParse(req.query);
+    const owner = userId && callback.success ? gitlabOAuth.owner(callback.data.state, userId) : null;
+    if (!owner || !callback.success) {
+      res.status(403).type("text").send("This GitLab authorization expired or belongs to another session. Start again from Paperclip.");
+      return;
+    }
+    assertCompanyAccess(req, owner.companyId);
+    const config = gitlabProjectConfig(owner.companyId);
+    if (!config?.oauth) {
+      res.status(403).type("text").send("GitLab OAuth is unavailable. Return to Paperclip.");
+      return;
+    }
+    try {
+      const connected = await gitlabOAuth.complete(
+        config.oauth, owner, callback.data.state, callback.data.error ? undefined : callback.data.code,
+      );
+      if (!connected) {
+        res.type("text").send("GitLab authorization was cancelled. You can return to Paperclip.");
+        return;
+      }
+      await logActivity(db, {
+        companyId: owner.companyId, actorType: "user", actorId: owner.userId,
+        action: "project.gitlab_connected", entityType: "company", entityId: owner.companyId,
+      });
+      res.type("text").send("GitLab connected. Close this tab and return to Paperclip.");
+    } catch {
+      res.status(422).type("text").send("GitLab authorization could not be completed. Close this tab and try again in Paperclip.");
+    }
+  });
+
   router.get("/companies/:companyId/gitlab-project-repositories", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const config = canUseGitlabCatalog(req) ? gitlabProjectConfig(companyId) : null;
-    if (!config) { res.json({ enabled: false, repositories: [], hasNextPage: false }); return; }
+    res.set("Cache-Control", "no-store");
+    if (!config || (config.oauth && !gitlabOAuthUser(req))) {
+      res.json({ enabled: false, repositories: [], hasNextPage: false });
+      return;
+    }
     const query = z.object({ search: z.string().max(100).default(""), page: z.coerce.number().int().min(1).max(1000).default(1) }).safeParse(req.query);
     if (!query.success) throw unprocessable("Invalid GitLab search or page");
-    res.json({ enabled: true, ...await listGitlabProjects(config, query.data.search, query.data.page) });
+    const credential = await gitlabCatalogCredential(req, companyId, config).catch(error => {
+      if (config.oauth && error instanceof HttpError && error.status === 422) return null;
+      throw error;
+    });
+    if (!credential) {
+      res.json({ enabled: true, connectRequired: true, repositories: [], hasNextPage: false });
+      return;
+    }
+    res.json({ enabled: true, oauthEnabled: Boolean(config.oauth), ...await listGitlabProjects(credential, query.data.search, query.data.page) });
   });
 
   router.get("/projects/:id/git-authorization", async (req, res) => {
@@ -470,7 +544,9 @@ export function projectRoutes(db: Db) {
       const project = await findProjectReceipt(db);
       if (project) { res.status(200).json(project); return; }
     }
-    const clone = gitlab && gitlabRepositoryId && !receiptOnly ? await cloneGitlabProject(gitlab, gitlabRepositoryId) : null;
+    const gitlabCredential = gitlab && !receiptOnly ? await gitlabCatalogCredential(req, companyId, gitlab) : null;
+    if (gitlab && !receiptOnly && !gitlabCredential) throw forbidden("Connect GitLab before creating a project.");
+    const clone = gitlabCredential && gitlabRepositoryId ? await cloneGitlabProject(gitlabCredential, gitlabRepositoryId) : null;
     const result = await db.transaction(async (tx) => {
       if (receiptKey) {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${receiptKey}, 0))`);
