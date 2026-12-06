@@ -1,6 +1,6 @@
 # Project source repositories
 
-The Create project dialog accepts a name and optional GitHub repository selections.
+The Create project dialog accepts a name and optional GitHub and GitLab repository selections.
 It uses the same `RepositoryEditor` as project Configuration. Description remains
 editable in Configuration. Status, goal links, and target dates remain supported by
 the API but are omitted from creation; Status and Goals are omitted from Configuration.
@@ -113,7 +113,11 @@ in integration/component tests; the suite does not authorize a real GitHub accou
 The self-hosted GitLab catalog is scoped to one Paperclip company and one GitLab
 group, including subgroups. An instance administrator can search it from the
 Create project dialog. The server rechecks the selected repository and clones
-its default branch into a new, private workspace before committing the project.
+each default branch into a separate local workspace before committing the project.
+GitHub selections use the existing GitHub workspace flow. Projects that include
+GitLab repositories are private. The first selected GitLab checkout is primary
+on creation. Adding repositories to an existing private local project keeps its
+current primary workspace.
 
 Set these variables in the Paperclip server environment:
 
@@ -148,3 +152,10 @@ encrypted with the instance key, and kept under the configured clone root.
 Keep that directory private and available to the same Paperclip process across
 restarts. This local workspace integration uses a single Paperclip process for
 pending redirects and token refresh.
+
+The create-project API accepts up to ten `gitlabRepositoryIds` in one request,
+alongside the existing GitHub `repositoryIds`. The legacy singular GitLab field
+still works. Configuration can add GitLab repositories to an existing private
+local project. The repository update accepts `addGitlabRepositoryIds` alongside
+the GitHub selection; attached GitLab workspaces are retained. Paperclip saves
+the selection only after all new GitLab checkouts succeed.

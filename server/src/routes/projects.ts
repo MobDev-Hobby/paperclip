@@ -3,7 +3,8 @@ import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } f
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
 import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
-import { cloneGitlabProject, gitlabProjectConfig, listGitlabProjects } from "../services/gitlab-project-repositories.js";
+import { cloneGitlabProjects, discardGitlabCheckouts, gitlabProjectConfig, listGitlabProjects } from "../services/gitlab-project-repositories.js";
+import { parseProjectExecutionWorkspacePolicy } from "../services/execution-workspace-policy.js";
 import { gitlabOAuthCallback, gitlabProjectOAuth } from "../services/gitlab-project-oauth.js";
 import { and, eq, sql } from "drizzle-orm";
 import { activityLog } from "@paperclipai/db";
@@ -41,7 +42,7 @@ import { HttpError, conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
-import { ensureProjectAccessMember } from "../services/projects.js";
+import { ensureProjectAccessMember, lockProjectRootMutation } from "../services/projects.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
   listConfiguredRuntimeServiceEntries,
@@ -58,6 +59,10 @@ import { assertCanManageProjectWorkspaceRuntimeServices } from "./workspace-runt
 import { getTelemetryClient } from "../telemetry.js";
 import { appendWithCap } from "../adapters/utils.js";
 import { secretService } from "../services/secrets.js";
+
+function normalizeGitLabWorkspaceUrl(url: string | null) {
+  return url?.replace(/\/$/, "").replace(/\.git$/i, "").toLowerCase();
+}
 
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
@@ -406,19 +411,58 @@ export function projectRoutes(db: Db) {
     res.json(await projectGitAuthorizationService(db).set(project.companyId, project.id, req.actor.userId, req.body.grantId));
   });
 
-  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)) })), async (req, res) => {
+  router.put("/projects/:id/repositories", validate(z.object({
+    repositoryIds: z.array(z.string().regex(/^\d+$/)),
+    addGitlabRepositoryIds: createProjectSchema.shape.gitlabRepositoryIds,
+  })), async (req, res) => {
     assertBoard(req);
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
     if (!project) return;
     if (!(await assertProjectReadAllowed(req, res, project))) return;
     if (!(await assertProjectWorkspaceWriteAllowed(req, res, project))) return;
     const repositories = await selectedRepositories(req, project.companyId, req.body.repositoryIds, project.workspaces);
-    const updated = await svc.replaceRepositories(project.id, repositories);
+    const addedIds = (req.body.addGitlabRepositoryIds ?? []) as string[];
+    const newIds = addedIds.filter(id => !project.workspaces.some(workspace => workspace.metadata?.gitlabProjectId === id));
+    const config = newIds.length && canUseGitlabCatalog(req) ? gitlabProjectConfig(project.companyId) : null;
+    if (newIds.length && !config) throw forbidden("The GitLab repository catalog is unavailable.");
+    if (newIds.length && (project.visibility !== "private" || parseProjectExecutionWorkspacePolicy(project.executionWorkspacePolicy)?.storageProviderPluginId)) {
+      throw unprocessable("GitLab checkouts require a private project with local workspace storage.");
+    }
+    const credential = config ? await gitlabCatalogCredential(req, project.companyId, config) : null;
+    if (config && !credential) throw forbidden("Connect GitLab before adding repositories.");
+    const checkouts = credential ? await cloneGitlabProjects(credential, newIds) : [];
+    const unused: typeof checkouts = [];
     const actor = getActorInfo(req);
+    let updated;
+    try {
+      updated = await db.transaction(async tx => {
+        const locked = await lockProjectRootMutation(tx, project.id);
+        if (!locked) throw conflict("The project is no longer available");
+        if (checkouts.length && (locked.visibility !== "private" || parseProjectExecutionWorkspacePolicy(locked.executionWorkspacePolicy)?.storageProviderPluginId)) {
+          throw unprocessable("GitLab checkouts require a private project with local workspace storage.");
+        }
+        const service = projectService(tx as unknown as Db, { captureWorkspaceUpdates: false });
+        const workspaces = await service.listWorkspaces(project.id);
+        await service.replaceRepositories(project.id, repositories);
+        for (const checkout of checkouts) {
+          if (workspaces.some(workspace => workspace.metadata?.gitlabProjectId === checkout.workspace.metadata.gitlabProjectId
+            || normalizeGitLabWorkspaceUrl(workspace.repoUrl) === normalizeGitLabWorkspaceUrl(checkout.workspace.repoUrl))) {
+            unused.push(checkout);
+            continue;
+          }
+          if (!await service.createWorkspace(project.id, checkout.workspace)) throw unprocessable("Invalid GitLab project workspace.");
+        }
+        return service.getById(project.id);
+      });
+    } catch (error) {
+      await discardGitlabCheckouts(checkouts);
+      throw error;
+    }
+    await discardGitlabCheckouts(unused);
     await logActivity(db, {
       companyId: project.companyId, actorType: actor.actorType, actorId: actor.actorId,
       action: "project.repositories_updated", entityType: "project", entityId: project.id,
-      details: { repositoryIds: repositories.map((repo) => repo.id) },
+      details: { repositoryIds: repositories.map((repo) => repo.id), ...(addedIds.length ? { addedGitlabRepositoryIds: addedIds } : {}) },
     });
     res.json(updated);
   });
@@ -487,7 +531,7 @@ export function projectRoutes(db: Db) {
       expectedStorageProviderPluginId?: string | null;
     };
 
-    const { workspace, repositoryIds, repositoryUrls, gitlabRepositoryId, idempotencyKey, environmentId, expectedStorageProviderPluginId, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; repositoryUrls?: string[]; gitlabRepositoryId?: string };
+    const { workspace, repositoryIds, repositoryUrls, gitlabRepositoryId, gitlabRepositoryIds, idempotencyKey, environmentId, expectedStorageProviderPluginId, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; repositoryUrls?: string[]; gitlabRepositoryId?: string; gitlabRepositoryIds?: string[] };
     const receiptOnly = req.get("X-Paperclip-Receipt-Only") === "true";
     if (receiptOnly && !idempotencyKey) throw unprocessable("Project receipt recovery requires an idempotency key");
     projectData.privacyOwnerUserId = req.actor.type === "board" ? req.actor.userId ?? null : req.actor.type === "agent" ? req.actor.onBehalfOfUserId ?? null : null;
@@ -512,19 +556,19 @@ export function projectRoutes(db: Db) {
     const configurationWarnings = projectData.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), projectData.env, "env") : [];
     if (workspace && (repositoryIds || repositoryUrls)) throw unprocessable("Use either workspace or repositoryIds/repositoryUrls when creating a project");
-    if (gitlabRepositoryId && (workspace || repositoryIds?.length || repositoryUrls?.length)) {
-      throw unprocessable("Choose a GitLab repository or another workspace source.");
-    }
-    const gitlab = gitlabRepositoryId && canUseGitlabCatalog(req) ? gitlabProjectConfig(companyId) : null;
-    if (gitlabRepositoryId && !gitlab) throw forbidden("The GitLab repository catalog is unavailable.");
-    if (gitlabRepositoryId) {
+    const gitlabIds = [...new Set([...(gitlabRepositoryId ? [gitlabRepositoryId] : []), ...(gitlabRepositoryIds ?? [])])];
+    if (gitlabIds.length > 10) throw unprocessable("Choose at most 10 GitLab repositories per request.");
+    if (gitlabIds.length && workspace) throw unprocessable("Choose GitLab repositories or an explicit workspace.");
+    const gitlab = gitlabIds.length && canUseGitlabCatalog(req) ? gitlabProjectConfig(companyId) : null;
+    if (gitlabIds.length && !gitlab) throw forbidden("The GitLab repository catalog is unavailable.");
+    if (gitlabIds.length) {
       if (expectedStorageProviderPluginId) throw unprocessable("GitLab checkouts require local workspace storage.");
       projectData.visibility = "private";
     }
     const urlRepositories = (repositoryUrls ?? []).map(normalizeProjectRepositoryUrl);
     const repositories = repositoryIds ? await selectedRepositories(req, companyId, repositoryIds) : null;
     const actor = getActorInfo(req);
-    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls, gitlabRepositoryId, environmentId, expectedStorageProviderPluginId })).digest("hex");
+    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls, gitlabRepositoryId, gitlabRepositoryIds, environmentId, expectedStorageProviderPluginId })).digest("hex");
     const receiptKey = idempotencyKey ? `project:${companyId}:${actor.actorId}:${runContext?.issue.id ?? "board"}:${idempotencyKey}` : null;
     const findProjectReceipt = async (database: Db) => {
       if (!receiptKey) return null;
@@ -546,7 +590,7 @@ export function projectRoutes(db: Db) {
     }
     const gitlabCredential = gitlab && !receiptOnly ? await gitlabCatalogCredential(req, companyId, gitlab) : null;
     if (gitlab && !receiptOnly && !gitlabCredential) throw forbidden("Connect GitLab before creating a project.");
-    const clone = gitlabCredential && gitlabRepositoryId ? await cloneGitlabProject(gitlabCredential, gitlabRepositoryId) : null;
+    const checkouts = gitlabCredential ? await cloneGitlabProjects(gitlabCredential, gitlabIds) : [];
     const result = await db.transaction(async (tx) => {
       if (receiptKey) {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${receiptKey}, 0))`);
@@ -596,9 +640,20 @@ export function projectRoutes(db: Db) {
         await service.createWorkspace(project.id, { name: repo.fullName, repoUrl: repo.url });
         registeredUrls.push(repo);
       }
-      const workspaceInput = clone?.workspace ?? workspace;
-      const createdWorkspace = workspaceInput ? await service.createWorkspace(project.id, workspaceInput) : null;
-      if (workspaceInput && !createdWorkspace) throw unprocessable("Invalid project workspace payload");
+      if (checkouts.length && parseProjectExecutionWorkspacePolicy(project.executionWorkspacePolicy)?.storageProviderPluginId) {
+        throw unprocessable("GitLab checkouts require local workspace storage.");
+      }
+      const createdWorkspaces = [];
+      if (workspace) {
+        const created = await service.createWorkspace(project.id, workspace);
+        if (!created) throw unprocessable("Invalid project workspace payload");
+        createdWorkspaces.push(created);
+      }
+      for (const [index, checkout] of checkouts.entries()) {
+        const created = await service.createWorkspace(project.id, { ...checkout.workspace, isPrimary: index === 0 });
+        if (!created) throw unprocessable("Invalid GitLab project workspace.");
+        createdWorkspaces.push(created);
+      }
       const hydrated = await service.getById(project.id);
       const activity = await persistActivity(tx as unknown as Db, {
         companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
@@ -608,23 +663,23 @@ export function projectRoutes(db: Db) {
           name: project.name, description: project.description, icon: project.icon,
           sourceIssueId: runContext?.issue.id ?? null,
           repositories: [...(repositories ?? []).map(repo => ({ id: repo.id, name: repo.fullName, url: repo.url })), ...registeredUrls.map(repo => ({ id: repo.url, name: repo.fullName, url: repo.url })),
-            ...(createdWorkspace?.repoUrl ? [{ id: createdWorkspace.id, name: createdWorkspace.name, url: createdWorkspace.repoUrl }] : []),
+            ...createdWorkspaces.flatMap(created => created.repoUrl ? [{ id: created.id, name: created.name, url: created.repoUrl }] : []),
           ],
-          workspaceId: createdWorkspace?.id ?? null,
+          workspaceId: createdWorkspaces[0]?.id ?? null,
           envKeys: project.env ? Object.keys(project.env).sort() : [],
           ...(receiptKey ? { idempotencyKey: receiptKey, fingerprint } : {}),
         },
       });
       return { project: hydrated ?? project, publication: activity.publication, duplicate: false };
     }).catch(async (error: unknown) => {
-      await clone?.discard().catch(() => {});
+      await discardGitlabCheckouts(checkouts);
       throw error;
     });
     if (!result) { res.status(204).end(); return; }
     if (result.publication) publishActivity(result.publication);
     if (result.project.env) await secretsSvc.syncEnvBindingsForTarget?.(companyId, { targetType: "project", targetId: result.project.id }, result.project.env);
     if (result.duplicate) {
-      await clone?.discard();
+      await discardGitlabCheckouts(checkouts);
       res.status(200).json(result.project);
       return;
     }

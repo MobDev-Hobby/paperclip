@@ -10,9 +10,10 @@ import { queryKeys } from "../lib/queryKeys";
 import { getLastProjectId } from "../lib/recent-projects";
 import { NewProjectForm } from "./NewProjectDialog";
 
-vi.mock("../api/projects", () => ({ projectsApi: { create: vi.fn(), environmentOptions: vi.fn() } }));
+vi.mock("../api/projects", () => ({ projectsApi: { create: vi.fn(), environmentOptions: vi.fn(), gitlabRepositoryOptions: vi.fn() } }));
 vi.mock("./ProjectRepositoryInput", () => ({
-  ProjectRepositoryInput: () => null,
+  ProjectRepositoryInput: ({ onChange }: { onChange: (repos: { id: string; fullName: string; url: string; connections: string[] }[]) => void }) =>
+    <button type="button" onClick={() => onChange([{ id: "42", fullName: "example/toolkit", url: "https://github.com/example/toolkit", connections: [] }])}>Select GitHub fixture</button>,
   repositoryOptionsKey: (companyId: string) => ["repositories", companyId],
 }));
 vi.mock("@/features/connections/ConnectionSetupFlow", () => ({ ConnectionSetupFlow: () => null }));
@@ -26,6 +27,7 @@ let root: ReturnType<typeof createRoot>;
 let container: HTMLDivElement;
 beforeEach(() => {
   localStorage.clear();
+  vi.mocked(projectsApi.gitlabRepositoryOptions).mockReset();
   vi.mocked(projectsApi.create).mockReset().mockResolvedValue({ id: "project-created" } as Awaited<ReturnType<typeof projectsApi.create>>);
   vi.mocked(projectsApi.environmentOptions).mockReset().mockResolvedValue({ groups: [], defaultEnvironmentId: null, error: null });
   container = document.createElement("div");
@@ -199,4 +201,40 @@ describe("project environment selection", () => {
     act(() => { select.value = "sandbox"; select.dispatchEvent(new Event("change", { bubbles: true })); });
     expect(container.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(false);
   });
+});
+
+it("submits multiple GitLab selections alongside GitHub, even when provider IDs overlap", async () => {
+  vi.mocked(projectsApi.gitlabRepositoryOptions).mockResolvedValue({
+    enabled: true,
+    hasNextPage: false,
+    repositories: [
+      { id: "42", fullName: "example/catalog", defaultBranch: "main", private: true },
+      { id: "43", fullName: "example/billing", defaultBranch: "stable", private: true },
+    ],
+  });
+  await renderForm();
+  const click = (label: string) => {
+    const button = [...container.querySelectorAll("button")].find(node => node.textContent?.trim() === label)!;
+    act(() => button.click());
+  };
+  click("Select GitHub fixture");
+  click("Add GitLab repo");
+  await settle();
+  for (const id of ["42", "43"]) {
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="GitLab repository"]')!;
+    act(() => {
+      select.value = id;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+  const input = container.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Mixed project");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  click("Create project");
+  await settle();
+  expect(projectsApi.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
+    name: "Mixed project", repositoryIds: ["42"], gitlabRepositoryIds: ["42", "43"], visibility: "private",
+  }));
 });

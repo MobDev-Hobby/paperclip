@@ -103,10 +103,33 @@ export async function cloneGitlabProject(config: Config, id: string) {
     });
     await rm(askpass);
     return { workspace: { name: repo.path_with_namespace, cwd, repoUrl: url,
-      repoRef: repo.default_branch, sourceType: "local_path" as const, isPrimary: true,
+      repoRef: repo.default_branch, sourceType: "local_path" as const,
       metadata: { gitlabProjectId: id } }, discard };
   } catch {
     if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
     throw unprocessable("Could not clone the GitLab repository on the Paperclip host. Check repository access and the default branch.");
   }
+}
+
+type GitLabCheckout = Awaited<ReturnType<typeof cloneGitlabProject>>;
+
+export async function discardGitlabCheckouts(checkouts: GitLabCheckout[]) {
+  await Promise.allSettled(checkouts.map(checkout => checkout.discard()));
+}
+
+export async function cloneGitlabProjects(config: Config, ids: string[]) {
+  const uniqueIds = [...new Set(ids)];
+  const checkouts: GitLabCheckout[] = [];
+  for (let start = 0; start < uniqueIds.length; start += 3) {
+    const results = await Promise.allSettled(uniqueIds.slice(start, start + 3).map(id => cloneGitlabProject(config, id)));
+    for (const result of results) {
+      if (result.status === "fulfilled") checkouts.push(result.value);
+    }
+    const failed = results.find(result => result.status === "rejected");
+    if (failed) {
+      await discardGitlabCheckouts(checkouts);
+      throw failed.reason;
+    }
+  }
+  return checkouts;
 }

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const git = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({ execFile: git }));
 
-import { cloneGitlabProject, listGitlabProjects } from "./gitlab-project-repositories.js";
+import { cloneGitlabProject, cloneGitlabProjects, discardGitlabCheckouts, listGitlabProjects } from "./gitlab-project-repositories.js";
 
 const repository = {
   id: 42, path_with_namespace: "example/platform/collection",
@@ -63,8 +63,29 @@ describe("GitLab project repositories", () => {
     });
     const result = await cloneGitlabProject(config, "42");
     expect(result.workspace.repoUrl).toBe("https://gitlab.com/example/platform/collection.git");
-    expect(result.workspace.isPrimary).toBe(true);
+    expect(result.workspace.sourceType).toBe("local_path");
     await expect(readFile(path.join(path.dirname(result.workspace.cwd), "git-askpass"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("clones each unique ID and keeps request order", async () => {
+    const second = { ...repository, id: 43, path_with_namespace: "example/platform/billing" };
+    fetchMock.mockImplementation(async (url: URL) => Response.json(url.pathname.endsWith("/42") ? repository : second));
+    git.mockImplementation((_command, _args, _options, callback) => callback(null, ""));
+    const clones = await cloneGitlabProjects(config, ["42", "43", "42"]);
+    expect(clones.map(clone => clone.workspace.metadata.gitlabProjectId)).toEqual(["42", "43"]);
+    expect(new Set(clones.map(clone => clone.workspace.cwd)).size).toBe(2);
+    expect(git).toHaveBeenCalledTimes(2);
+    await discardGitlabCheckouts(clones);
+    expect(await readdir(directory)).toEqual(["token"]);
+  });
+
+  it("removes the successful sibling checkout when another repository is unavailable", async () => {
+    fetchMock.mockImplementation(async (url: URL) => url.pathname.endsWith("/42")
+      ? Response.json(repository) : new Response(null, { status: 404 }));
+    git.mockImplementation((_command, _args, _options, callback) => callback(null, ""));
+    await expect(cloneGitlabProjects(config, ["42", "43"])).rejects.toThrow("Could not read GitLab repositories");
+    expect(git).toHaveBeenCalledTimes(1);
+    expect(await readdir(directory)).toEqual(["token"]);
   });
 
   it("reports an invalid clone root as a clone error", async () => {
