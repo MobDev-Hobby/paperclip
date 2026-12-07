@@ -34,6 +34,7 @@ export function BudgetPolicyCard({
   onSave,
   onUnpricedUsagePolicyChange,
   onReservationChange,
+  onIncludeSubscriptionUsageChange,
   isSaving,
   compact = false,
   variant = "card",
@@ -42,6 +43,7 @@ export function BudgetPolicyCard({
   onSave?: (amountCents: number) => void;
   onReservationChange?: (cents: string) => void;
   onUnpricedUsagePolicyChange?: (policy: "block" | "allow") => void;
+  onIncludeSubscriptionUsageChange?: (include: boolean) => void;
   isSaving?: boolean;
   compact?: boolean;
   variant?: "card" | "plain";
@@ -68,7 +70,7 @@ export function BudgetPolicyCard({
       onClick={() => { if (reservationCents !== null) onReservationChange(reservationCents); }}>Update reservation</Button>
   </div> : null;
 
-  const advancedSettings = onReservationChange || onUnpricedUsagePolicyChange ? (
+  const advancedSettings = onReservationChange || onUnpricedUsagePolicyChange || onIncludeSubscriptionUsageChange ? (
     <details className="space-y-3">
       <summary className="cursor-pointer text-sm font-medium">Advanced settings</summary>
       <div className="space-y-4">
@@ -78,6 +80,16 @@ export function BudgetPolicyCard({
               onChange={(event) => onUnpricedUsagePolicyChange(event.target.checked ? "block" : "allow")} />
             Block new work when usage has no reliable price
           </label>
+        )}
+        {onIncludeSubscriptionUsageChange && (
+          <div className="space-y-1">
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={Boolean(summary.subscriptionEstimateSince)} disabled={isSaving}
+                onChange={(event) => onIncludeSubscriptionUsageChange(event.target.checked)} />
+              Count subscription usage at estimated API rates
+            </label>
+            <p className="text-xs text-muted-foreground">The budget counts estimates for usage observed after you enable this option.</p>
+          </div>
         )}
         {reservationSection}
       </div>
@@ -133,6 +145,14 @@ export function BudgetPolicyCard({
   const progressSection = (
     <div className="space-y-2">
       {summary.pendingRunCount > 0 && <p className="text-sm text-destructive">{summary.pendingRunCount} completed runs await accounting.</p>}
+      {summary.subscriptionEstimateSince && (
+        <p className="text-sm text-muted-foreground">
+          Charges {formatCents(Number(summary.billedObservedCents ?? 0))} · Subscription estimate {formatCents(Number(summary.estimatedSubscriptionCents ?? 0))}
+        </p>
+      )}
+      {(summary.unestimatedSubscriptionEventCount ?? 0) > 0 && (
+        <p className="text-sm text-destructive">{summary.unestimatedSubscriptionEventCount} subscription usage events have no rate estimate.</p>
+      )}
       {summary.unpricedEventCount > 0 && (
         <p className="text-sm text-destructive">{summary.unpricedEventCount} usage events are unpriced. Known spend excludes their unknown cost.</p>
       )}

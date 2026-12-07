@@ -79,6 +79,10 @@ const additionalSerializedServerTests = new Set([
 const hasSharedTestDatabase = Object.entries(process.env).some(([key, value]) =>
   key.startsWith("PAPERCLIP_") && key.endsWith("_TEST_DATABASE_URL") && value?.trim(),
 );
+const isGitHubHosted = process.env.RUNNER_ENVIRONMENT === "github-hosted";
+const generalServerWorkers = isGitHubHosted
+  ? Math.min(4, os.availableParallelism())
+  : 3;
 let invocationIndex = 0;
 const serializedModeName = "serialized";
 const generalModeName = "general";
@@ -350,6 +354,7 @@ function parseCliOptions(argv) {
     mode === serializedModeName ||
     (mode === generalModeName &&
       ([...generalServerGroups, generalChatGroupName, generalServerNativeRunnerGroupName, generalWorkspacesAGroupName].includes(group)
+        || (group === generalWorkspacesBGroupName && shardIndex === 0 && shardCount === 1)
         || Boolean(process.env.PAPERCLIP_CI_TEST_SELECTION)
           && [generalWorkspacesBGroupName, generalWorkspacesCGroupName].includes(group)));
   if (!shardAllowed && shardIndex !== null) {
@@ -525,12 +530,20 @@ async function runProjectGroup(projects, groupName, shardIndex = null, shardCoun
   }
 }
 
-function chatShardWorkers(index, count) {
-  const workers = count > 1 && !hasSharedTestDatabase && !options.serialChat ? 3 : 1;
+function chatShardWorkers(index, count, lineCount = Infinity) {
+  const parallelWorkers = count > 1 ? 3
+    : isGitHubHosted && count === 1 ? Math.max(1, Math.min(3, generalServerWorkers, lineCount)) : 1;
+  const workers = hasSharedTestDatabase || options.serialChat ? 1 : parallelWorkers;
   return Array.from({ length: workers }, (_, offset) => ({
     index: (index ?? 0) * workers + offset,
     count: (count ?? 1) * workers,
   }));
+}
+
+function selectNativeRunnerSuites(shardIndex, shardCount) {
+  return shardCount !== null && shardCount > 1
+    ? selectGeneralServerShard(nativeRunnerSuites, shardIndex, shardCount, generalServerShardDurations)
+    : nativeRunnerSuites;
 }
 
 async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCount = null, additionalExcludedSuites = []) {
@@ -538,8 +551,11 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
     // Each invocation gets its own temporary home and embedded PostgreSQL.
     // Wait for both children even on failure so no sibling is abandoned.
     const args = ["--project", "@paperclipai/server", ...serializedServerVitestArgs, chatSuite];
-    const workers = chatShardWorkers(shardIndex, shardCount);
     const collected = await collectVitestList(args, isolatedTestEnv(), "all");
+    const sourceLines = readFileSync(path.resolve(repoRoot, chatSuite), "utf8").split("\n");
+    const sourceLocations = new Set(collected.filter(test => chatSuiteRunLine(sourceLines, test.location.line) !== null)
+      .map(test => test.location.line));
+    const workers = chatShardWorkers(shardIndex, shardCount, sourceLocations.size);
     const results = await Promise.allSettled(workers.map((shard) =>
       runVitest(args, "chat integration test shard", { ...shard, collected }),
     ));
@@ -549,9 +565,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
   }
   if (groupName === generalServerNativeRunnerGroupName) {
     // Release verification on master runs this group in sharded Runner jobs.
-    const suites = shardCount !== null && shardCount > 1
-      ? selectGeneralServerShard(nativeRunnerSuites, shardIndex, shardCount, generalServerShardDurations)
-      : nativeRunnerSuites;
+    const suites = selectNativeRunnerSuites(shardIndex, shardCount);
     if (suites.length === 0) {
       console.log(`\n[test:run] native runner vertical-slice suite shard ${shardIndex + 1}/${shardCount}: 0 suites; skipping`);
       return;
@@ -593,7 +607,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
           // An explicit shared test database cannot be isolated this way.
           ...(hasSharedTestDatabase
             ? serializedServerVitestArgs
-            : ["--pool=forks", "--isolate", "--fileParallelism", "--maxWorkers=3"]),
+            : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${generalServerWorkers}`]),
           ...shardFiles,
         ],
         `${groupName} shard ${shardIndex + 1}/${shardCount}`,
@@ -729,7 +743,7 @@ if (options.dryRun) {
           defaultChatShards
             ? generalServerTestFiles.filter(file => file !== chatSuite)
             : options.mode === generalModeName && options.group === generalServerNativeRunnerGroupName
-            ? nativeRunnerSuites
+            ? selectNativeRunnerSuites(options.shardIndex, options.shardCount)
             : options.mode === generalModeName &&
                 generalServerGroups.includes(options.group) &&
                 options.shardCount !== null

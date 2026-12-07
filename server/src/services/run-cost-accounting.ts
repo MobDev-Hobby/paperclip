@@ -406,6 +406,8 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     const validParts = parts.length > 0 && tokensMatch && costMatches
       && parts.every((part) => text(part.model) && amount(part.costUsd) !== null)
       && new Set(parts.map((part) => part.model)).size === parts.length;
+    const projection = object(usage.budgetExposure);
+    const cumulative = usage.usageSource === "session_cumulative";
     if (validParts) {
       let allocated = 0n;
       for (const [index, part] of parts.entries()) {
@@ -419,10 +421,16 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
           ...receipt, idempotencyKey: `heartbeat:${run.id}:model:${index}`, model: text(part.model)!,
           inputTokens: amount(partUsage.inputTokens) ?? 0, cachedInputTokens: amount(partUsage.cachedInputTokens) ?? 0,
           outputTokens: amount(partUsage.outputTokens) ?? 0, costCents: partCents,
-        }, publications, undefined, { deferBudgetEvaluation: true });
+        }, publications, undefined, { deferBudgetEvaluation: true, cacheWriteTokens: amount(partUsage.cacheWriteTokens) ?? undefined,
+          ...(cumulative || projection.estimatedSubscriptionCents === null ? { estimatedSubscriptionCents: null } : {}) });
       }
     } else {
-      await createCostEventInTransaction(tx, run.companyId, receipt, publications, undefined, { deferBudgetEvaluation: true });
+      await createCostEventInTransaction(tx, run.companyId, receipt, publications, undefined, {
+        deferBudgetEvaluation: true,
+        cacheWriteTokens: amount(usage.cacheWriteTokens) ?? undefined,
+        ...(cumulative || parts.length || Object.hasOwn(projection, "estimatedSubscriptionCents")
+          ? { estimatedSubscriptionCents: cumulative ? null : text(projection.estimatedSubscriptionCents) } : {}),
+      });
     }
     await queueBudgetEvaluation(tx, { companyId: run.companyId, agentId: run.agentId, projectId: text(scope.projectId) });
     // Late usage reported by a later run can arrive before this charge posts.

@@ -16,6 +16,7 @@ export const budgetPolicies = pgTable(
     warnPercent: integer("warn_percent").notNull().default(80),
     hardStopEnabled: boolean("hard_stop_enabled").notNull().default(true),
     unpricedUsagePolicy: text("unpriced_usage_policy").notNull().default("block"),
+    subscriptionEstimateSince: timestamp("subscription_estimate_since", { withTimezone: true }),
     notifyEnabled: boolean("notify_enabled").notNull().default(true),
     isActive: boolean("is_active").notNull().default(true),
     enforcementVersion: integer("enforcement_version").notNull().default(0),

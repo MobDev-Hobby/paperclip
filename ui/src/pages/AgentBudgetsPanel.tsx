@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { AgentDetail as AgentDetailRecord, BudgetOverview, BudgetPolicySummary } from "@paperclipai/shared";
+import type { AgentDetail as AgentDetailRecord, BudgetOverview, BudgetPolicySummary, BudgetPolicyUpsertInput } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { BudgetIncidentCard } from "../components/BudgetIncidentCard";
 import { BudgetPolicyCard } from "../components/BudgetPolicyCard";
@@ -58,7 +58,7 @@ export function AgentBudgetsPanel({ agent, companyId }: { agent: BudgetAgent; co
     queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
   };
   const policy = useMutation({
-    mutationFn: (changes: { amount?: number; reservationCents?: string; unpricedUsagePolicy?: "block" | "allow" }) =>
+    mutationFn: (changes: Pick<BudgetPolicyUpsertInput, "amount" | "reservationCents" | "unpricedUsagePolicy" | "includeSubscriptionUsage">) =>
       budgetsApi.upsertPolicy(companyId, {
         scopeType: "agent",
         scopeId: agent.id,
@@ -105,6 +105,7 @@ export function AgentBudgetsPanel({ agent, companyId }: { agent: BudgetAgent; co
         onSave={(amount) => policy.mutate({ amount })}
         onReservationChange={(reservationCents) => policy.mutate({ reservationCents })}
         onUnpricedUsagePolicyChange={(unpricedUsagePolicy) => policy.mutate({ unpricedUsagePolicy })}
+        onIncludeSubscriptionUsageChange={summary.policyId ? (includeSubscriptionUsage) => policy.mutate({ includeSubscriptionUsage }) : undefined}
       />
     </div>
   );

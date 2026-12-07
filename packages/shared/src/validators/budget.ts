@@ -17,6 +17,7 @@ export const upsertBudgetPolicySchema = z.object({
   warnPercent: z.number().int().min(1).max(99).optional(),
   hardStopEnabled: z.boolean().optional(),
   unpricedUsagePolicy: z.enum(["block", "allow"]).optional(),
+  includeSubscriptionUsage: z.boolean().optional(),
   notifyEnabled: z.boolean().optional(),
   isActive: z.boolean().optional(),
 });

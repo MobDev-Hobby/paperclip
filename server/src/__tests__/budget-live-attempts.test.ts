@@ -6,7 +6,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { agents, budgetPolicies, budgetReservations, companies, costEvents, createDb, heartbeatRuns, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { computeObservedSpend, flushBudgetEvaluationWork } from "../services/budgets.js";
+import { budgetService, computeObservedSpend, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { accountRunCost } from "../services/run-cost-accounting.js";
 import { createRunUsageRecorder, replayUsageReceipts, type UsageReceiptEnvelope } from "../services/usage-receipts.js";
 
@@ -71,6 +71,62 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await computeObservedSpend(db, f.policy)).toMatchObject({ liveObservedCents: "0.0000000", ledgerCents: "80.0000000" });
     expect(await db.select().from(costEvents)).toHaveLength(1);
     await flushBudgetEvaluationWork(db, { companyId: f.companyId });
+    expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].lifecycleHolds).not.toContain("budget");
+  });
+
+  it("enforces opt-in subscription usage from activation and counts it once after settlement", async () => {
+    const f = await fixture(false);
+    const billing = { ...f.identity, billingType: "subscription_included" as const };
+    await db.insert(costEvents).values({
+      companyId: f.companyId, agentId: f.agentId, ...billing, costCents: 0,
+      estimatedSubscriptionCents: "10000", occurredAt: new Date(Date.now() - 60000),
+    });
+    const budgets = budgetService(db);
+    const scope = { scopeType: "agent" as const, scopeId: f.agentId, windowKind: "lifetime" as const };
+    const enabled = await budgets.upsertPolicy(f.companyId, { ...scope, includeSubscriptionUsage: true }, "board");
+    expect(enabled).toMatchObject({ observedAmount: 0, estimatedSubscriptionCents: "0.0000000" });
+    expect(enabled.subscriptionEstimateSince).toBeInstanceOf(Date);
+    const edited = await budgets.upsertPolicy(f.companyId, { ...scope, warnPercent: 90 }, "board");
+    expect(edited.subscriptionEstimateSince).toEqual(enabled.subscriptionEstimateSince);
+    const [policy] = await db.select().from(budgetPolicies).where(eq(budgetPolicies.id, f.policy.id));
+
+    await db.insert(budgetReservations).values({ companyId: f.companyId, agentId: f.agentId, runId: f.runId, amountCents: "10" });
+    await f.recorder.capture({ ...f.partial, ...billing });
+    expect(await computeObservedSpend(db, policy)).toMatchObject({
+      liveObservedCents: "100.2000000", billedObservedCents: "0.0000000",
+      effectiveHeldCents: "100.2000000", estimatedSubscriptionCents: "100.2000000", totalExact: "100.2000000",
+    });
+    expect(await computeObservedSpend(db, f.policy)).toMatchObject({ totalExact: "0.0000000" });
+    await flushBudgetEvaluationWork(db, { companyId: f.companyId });
+    expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].lifecycleHolds).toContain("budget");
+
+    await f.recorder.capture({ ...f.partial, ...billing, complete: true });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await accountRunCost(db, f.runId)).toBe(true);
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, f.runId));
+    expect(event).toMatchObject({ costCents: 0, estimatedSubscriptionCents: "100.2000000" });
+    expect(await computeObservedSpend(db, policy)).toMatchObject({
+      ledgerCents: "100.2000000", liveObservedCents: "0.0000000", billedObservedCents: "0.0000000",
+      estimatedSubscriptionCents: "100.2000000", totalExact: "100.2000000",
+    });
+    const disabled = await budgets.upsertPolicy(f.companyId, { ...scope, includeSubscriptionUsage: false }, "board");
+    expect(disabled).toMatchObject({ subscriptionEstimateSince: null, observedAmount: 0, status: "ok" });
+    expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].lifecycleHolds).not.toContain("budget");
+  });
+
+  it("shows an unestimated subscription event only for budgets that include subscription usage", async () => {
+    const f = await fixture(false);
+    const budgets = budgetService(db);
+    const scope = { scopeType: "agent" as const, scopeId: f.agentId, windowKind: "lifetime" as const };
+    await budgets.upsertPolicy(f.companyId, { ...scope, includeSubscriptionUsage: true }, "board");
+    await db.insert(costEvents).values({
+      companyId: f.companyId, agentId: f.agentId, provider: "openai", model: "fixture-unpriced-model",
+      billingType: "subscription_included", inputTokens: 100, costCents: 0, occurredAt: new Date(),
+    });
+    const blocking = await budgets.upsertPolicy(f.companyId, scope, "board");
+    expect(blocking).toMatchObject({ status: "hard_stop", unestimatedSubscriptionEventCount: 1, unpricedEventCount: 0 });
+    const allowing = await budgets.upsertPolicy(f.companyId, { ...scope, unpricedUsagePolicy: "allow" }, "board");
+    expect(allowing).toMatchObject({ status: "ok", unestimatedSubscriptionEventCount: 1 });
     expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].lifecycleHolds).not.toContain("budget");
   });
 

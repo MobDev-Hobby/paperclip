@@ -104,7 +104,9 @@ describe("instruction working copies that cannot make progress", () => {
   }
   async function settle() {
     let last = -1;
-    for (let quiet = 0, turns = 0; quiet < 40 && turns < 20_000; turns++) {
+    const deadline = vi.getRealSystemTime() + 15_000;
+    for (let quiet = 0; quiet < 40;) {
+      if (vi.getRealSystemTime() >= deadline) throw new Error("Instruction copy work did not settle");
       await new Promise(resolve => setImmediate(resolve));
       const current = meter.read().statements;
       quiet = current === last && idleWorkSnapshot().active === 0 ? quiet + 1 : 0;
@@ -199,7 +201,8 @@ describe("instruction working copies that cannot make progress", () => {
       const drain = await advance(60_000, () => Date.now() + 1000);
       const rows = await db.select({ next: agentInstructionWorkingCopies.nextAttemptAt }).from(agentInstructionWorkingCopies)
         .where(eq(agentInstructionWorkingCopies.companyId, companyId));
-      expect(rows.every(row => row.next!.getTime() - Date.now() > 5 * HOUR)).toBe(true);
+      expect(rows).toHaveLength(300);
+      expect(rows.every(row => row.next && row.next.getTime() - Date.now() > 5 * HOUR)).toBe(true);
       expect(meter.read().transactions - before.transactions).toBeLessThanOrEqual(300);
       expect(drain.stopChecks).toBeLessThanOrEqual(300);
       expect(drain.workSignals).toBe(0);

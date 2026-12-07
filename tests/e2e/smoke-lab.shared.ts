@@ -213,6 +213,10 @@ async function startSmokeLabServices(request: APIRequestContext, companyId: stri
   await json(await request.post(`/api/companies/${companyId}/smoke-lab/services/start`));
 }
 
+async function stopSmokeLabServices(request: APIRequestContext, companyId: string) {
+  await json(await request.post(`/api/companies/${companyId}/smoke-lab/services/stop`));
+}
+
 async function installFixtures(request: APIRequestContext, companyId: string): Promise<FixtureInstall> {
   return await json<FixtureInstall>(await request.post(`/api/companies/${companyId}/smoke-lab/install-fixtures`));
 }
@@ -322,9 +326,9 @@ export const defineSmokeLabSuite = (label: string, scenarios: SmokeLabScenario[]
     const isPartialRun = scenarios.length < ciSmokeLabScenarios.length;
 
     try {
-      await startSmokeLabServices(request, seed.companyId);
-
       for (const scenario of scenarios) {
+        await stopSmokeLabServices(request, seed.companyId);
+        await startSmokeLabServices(request, seed.companyId);
         const fixtures = await installFixtures(request, seed.companyId);
         const connection = connectionForScenario(fixtures, scenario);
 
@@ -444,6 +448,7 @@ export const defineSmokeLabSuite = (label: string, scenarios: SmokeLabScenario[]
       failed.push(error instanceof Error ? error.message : String(error));
       throw error;
     } finally {
+      await stopSmokeLabServices(request, seed.companyId).catch(() => undefined);
       await updateSmokeRun(request, seed.companyId, smokeRun.id, failed.length > 0 ? "failed" : "passed", {
         catalog: "tests/e2e/smoke-lab.catalog.ts",
         scenarioCount: scenarios.length,

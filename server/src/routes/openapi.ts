@@ -5354,6 +5354,40 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/gitlab-project-repositories",
+  tags: ["projects"],
+  summary: "List GitLab repositories available for project workspaces",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ search: z.string().max(100).optional(), page: z.number().int().min(1).max(1000).optional() }),
+  },
+  responses: {
+    200: r.ok(z.object({
+      enabled: z.boolean(),
+      connectRequired: z.boolean().optional(),
+      oauthEnabled: z.boolean().optional(),
+      repositories: z.array(z.object({
+        id: z.string(), fullName: z.string(), defaultBranch: z.string(), private: z.boolean(),
+      })),
+      hasNextPage: z.boolean(),
+    })),
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/gitlab-oauth/start",
+  tags: ["projects"],
+  summary: "Begin GitLab authorization for the current board session",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(z.object({ url: z.string().url() })), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/projects",
   tags: ["projects"],
@@ -6354,6 +6388,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/budgets/policies",
   tags: ["costs"],
   summary: "Create or update a budget policy",
+  description: "Set includeSubscriptionUsage to count included subscription usage at estimated API rates. Estimates start when enabled. The budget summary reports billed usage and estimates separately.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(upsertBudgetPolicySchema),
