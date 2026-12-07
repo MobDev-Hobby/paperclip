@@ -41,7 +41,7 @@ import { accessService, projectService, logActivity, workspaceOperationService }
 import { HttpError, conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { ensureProjectAccessMember, lockProjectRootMutation } from "../services/projects.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
@@ -345,7 +345,7 @@ export function projectRoutes(db: Db) {
       error: z.string().max(256).optional(),
     }).safeParse(req.query);
     const owner = userId && callback.success ? gitlabOAuth.owner(callback.data.state, userId) : null;
-    if (!owner || !callback.success) {
+    if (!owner || !callback.success || !hasCompanyAccess(req, owner.companyId)) {
       res.status(403).type("text").send("This GitLab authorization expired or belongs to another session. Start again from Paperclip.");
       return;
     }
