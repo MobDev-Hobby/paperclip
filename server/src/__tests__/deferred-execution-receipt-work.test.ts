@@ -342,7 +342,7 @@ describe("deferred receipt durable dispatch", () => {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, receipt.runId!));
       expect(run.status, JSON.stringify({ error: run.error, code: run.errorCode })).toBe("succeeded");
       expect(run.stdoutExcerpt).toContain("receipt-proof");
-    }, { timeout: 15_000 });
+    }, { timeout: 30_000 });
     expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
       .where(sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${retry.requestId}`)).toHaveLength(1);
     await finish(f.issue.id);

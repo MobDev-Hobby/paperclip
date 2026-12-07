@@ -530,8 +530,9 @@ async function runProjectGroup(projects, groupName, shardIndex = null, shardCoun
   }
 }
 
-function chatShardWorkers(index, count) {
-  const parallelWorkers = count > 1 ? 3 : isGitHubHosted && count === 1 ? Math.min(3, generalServerWorkers) : 1;
+function chatShardWorkers(index, count, lineCount = Infinity) {
+  const parallelWorkers = count > 1 ? 3
+    : isGitHubHosted && count === 1 ? Math.max(1, Math.min(3, generalServerWorkers, lineCount)) : 1;
   const workers = hasSharedTestDatabase || options.serialChat ? 1 : parallelWorkers;
   return Array.from({ length: workers }, (_, offset) => ({
     index: (index ?? 0) * workers + offset,
@@ -550,8 +551,11 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
     // Each invocation gets its own temporary home and embedded PostgreSQL.
     // Wait for both children even on failure so no sibling is abandoned.
     const args = ["--project", "@paperclipai/server", ...serializedServerVitestArgs, chatSuite];
-    const workers = chatShardWorkers(shardIndex, shardCount);
     const collected = await collectVitestList(args, isolatedTestEnv(), "all");
+    const sourceLines = readFileSync(path.resolve(repoRoot, chatSuite), "utf8").split("\n");
+    const sourceLocations = new Set(collected.filter(test => chatSuiteRunLine(sourceLines, test.location.line) !== null)
+      .map(test => test.location.line));
+    const workers = chatShardWorkers(shardIndex, shardCount, sourceLocations.size);
     const results = await Promise.allSettled(workers.map((shard) =>
       runVitest(args, "chat integration test shard", { ...shard, collected }),
     ));
