@@ -79,6 +79,10 @@ const additionalSerializedServerTests = new Set([
 const hasSharedTestDatabase = Object.entries(process.env).some(([key, value]) =>
   key.startsWith("PAPERCLIP_") && key.endsWith("_TEST_DATABASE_URL") && value?.trim(),
 );
+const isGitHubHosted = process.env.RUNNER_ENVIRONMENT === "github-hosted";
+const generalServerWorkers = isGitHubHosted
+  ? Math.min(4, os.availableParallelism())
+  : 3;
 let invocationIndex = 0;
 const serializedModeName = "serialized";
 const generalModeName = "general";
@@ -350,6 +354,7 @@ function parseCliOptions(argv) {
     mode === serializedModeName ||
     (mode === generalModeName &&
       ([...generalServerGroups, generalChatGroupName, generalServerNativeRunnerGroupName, generalWorkspacesAGroupName].includes(group)
+        || (group === generalWorkspacesBGroupName && shardIndex === 0 && shardCount === 1)
         || Boolean(process.env.PAPERCLIP_CI_TEST_SELECTION)
           && [generalWorkspacesBGroupName, generalWorkspacesCGroupName].includes(group)));
   if (!shardAllowed && shardIndex !== null) {
@@ -526,7 +531,8 @@ async function runProjectGroup(projects, groupName, shardIndex = null, shardCoun
 }
 
 function chatShardWorkers(index, count) {
-  const workers = count > 1 && !hasSharedTestDatabase && !options.serialChat ? 3 : 1;
+  const parallelWorkers = count > 1 ? 3 : isGitHubHosted && count === 1 ? Math.min(3, generalServerWorkers) : 1;
+  const workers = hasSharedTestDatabase || options.serialChat ? 1 : parallelWorkers;
   return Array.from({ length: workers }, (_, offset) => ({
     index: (index ?? 0) * workers + offset,
     count: (count ?? 1) * workers,
@@ -597,7 +603,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
           // An explicit shared test database cannot be isolated this way.
           ...(hasSharedTestDatabase
             ? serializedServerVitestArgs
-            : ["--pool=forks", "--isolate", "--fileParallelism", "--maxWorkers=3"]),
+            : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${generalServerWorkers}`]),
           ...shardFiles,
         ],
         `${groupName} shard ${shardIndex + 1}/${shardCount}`,

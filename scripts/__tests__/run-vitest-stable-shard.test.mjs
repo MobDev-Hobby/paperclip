@@ -93,11 +93,20 @@ test("general shards retain scripts and route-named suites outside the serialize
 });
 
 for (const group of ["general-workspaces-b", "general-workspaces-c"]) {
-  test(`shard flags are rejected for the ${group} group`, () => {
+  test(`multiple shards are rejected for the ${group} group`, () => {
     const result = dryRun(["--mode", "general", "--group", group, "--shard-index", "0", "--shard-count", "3"]);
     assert.notEqual(result.status, 0, `${group} must not accept shard flags`);
   });
 }
+
+test("the hosted single workspaces-b shard covers the full workspace lane", () => {
+  const args = ["--mode", "general", "--group", "general-workspaces-b"];
+  const full = dryRunJson(args);
+  const hosted = dryRunJson([...args, "--shard-index", "0", "--shard-count", "1"]);
+  assert.ok(hosted.workspaceProjects.length > 0);
+  assert.deepEqual(hosted.workspaceProjects, full.workspaceProjects);
+  assert.equal(hosted.workspacesVitestShard, null);
+});
 
 test("workspace lanes cover every non-server project in the root Vitest configuration", () => {
   const config = readFileSync(path.join(repoRoot, "vitest.config.ts"), "utf8");
@@ -702,6 +711,16 @@ test("shared-database and unsharded chat runs retain one serial partition", () =
     { PAPERCLIP_TEST_DATABASE_URL: "" }).chatVitestShards, [{ index: 0, count: 1 }]);
 });
 
+test("the hosted single chat shard runs disjoint partitions with isolated databases", () => {
+  const args = ["--mode", "general", "--group", "general-chat", "--shard-index", "0", "--shard-count", "1"];
+  const env = { RUNNER_ENVIRONMENT: "github-hosted", PAPERCLIP_TEST_DATABASE_URL: "" };
+  const count = Math.min(3, os.availableParallelism());
+  assert.deepEqual(dryRunJson(args, env).chatVitestShards, Array.from({ length: count }, (_, index) => ({ index, count })));
+  assert.deepEqual(dryRunJson([...args, "--serial-chat"], env).chatVitestShards, [{ index: 0, count: 1 }]);
+  assert.deepEqual(dryRunJson(args, { ...env, PAPERCLIP_TEST_DATABASE_URL: "postgresql://shared/test" }).chatVitestShards,
+    [{ index: 0, count: 1 }]);
+});
+
 test("default chat isolation covers six partitions without dropping native suites", () => {
   for (const args of [[], ["--mode", "general"]]) {
     for (const workflow of ["PR", "Release", ""]) {
@@ -884,23 +903,25 @@ for (const [group, parallelWorkers, shardArgs] of [
   writeFileSync(fakePnpm, `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(receipt)}, JSON.stringify(process.argv.slice(2)));\n`);
   chmodSync(fakePnpm, 0o755);
   try {
-    for (const [databaseEnv, workers] of [
+    for (const [overrides, workers] of [
       [{}, parallelWorkers],
       [{ PAPERCLIP_TEST_DATABASE_URL: "postgresql://shared/test" }, 1],
       [{ PAPERCLIP_ISSUE_RECOVERY_TEST_DATABASE_URL: "postgresql://shared/recovery_test" }, 1],
       [{ PAPERCLIP_TEST_POSTGRES_ADMIN_URL: "postgresql://owned/postgres" }, parallelWorkers],
+      [{ RUNNER_ENVIRONMENT: "github-hosted" }, group === "general-server-native-runner" ? 4 : Math.min(4, os.availableParallelism())],
     ]) {
-      const env = workflowEnv({ PATH: `${directory}${path.delimiter}${process.env.PATH}`, PAPERCLIP_CI_PROFILE: "false" });
+      const env = workflowEnv({ PATH: `${directory}${path.delimiter}${process.env.PATH}`, PAPERCLIP_CI_PROFILE: "false", RUNNER_ENVIRONMENT: "" });
       for (const key of Object.keys(env)) if (key.endsWith("_TEST_DATABASE_URL")) delete env[key];
-      Object.assign(env, databaseEnv);
+      Object.assign(env, overrides);
       const result = spawnSync(process.execPath, [script, "--mode", "general", "--group", group, ...shardArgs], {
         cwd: repoRoot, encoding: "utf8", env,
       });
       assert.equal(result.status, 0, result.stdout + result.stderr);
       const args = JSON.parse(readFileSync(receipt, "utf8"));
+      const sharesDatabase = Object.keys(overrides).some(key => key.endsWith("_TEST_DATABASE_URL"));
       assert.ok(args.includes(`--maxWorkers=${workers}`));
-      assert.ok(args.includes(workers > 1 ? "--fileParallelism" : "--no-file-parallelism"));
-      if (workers > 1) assert.ok(args.includes("--pool=forks") && args.includes("--isolate"));
+      assert.ok(args.includes(sharesDatabase ? "--no-file-parallelism" : "--fileParallelism"));
+      if (!sharesDatabase) assert.ok(args.includes("--pool=forks") && args.includes("--isolate"));
       if (group === "general-server-native-runner") {
         for (const file of [restartRecoverySuitePath, ...restartWaitSuites]) assert.ok(args.includes(file));
       }
