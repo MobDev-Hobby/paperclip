@@ -37,6 +37,16 @@ PATCH /api/agents/{agentId}
 { "budgetMonthlyCents": 5000 }
 ```
 
+### Estimate included subscription usage
+
+Open **Audit → Budgets → Advanced settings** on a saved organization, agent, or project budget. Enable **Count subscription usage at estimated API rates**. The API exposes the same option as `includeSubscriptionUsage` on a budget policy.
+
+The budget starts counting subscription estimates at activation. It adds the estimate to billed usage for warnings and hard stops. The budget card shows both amounts.
+
+The estimate uses the built-in OpenAI and Anthropic rate cards for supported models. It prices ordinary input, cache reads, cache writes when reported, and output separately. A missing cache-write count uses the ordinary input rate for those tokens. Usage events with tokens and no supported rate appear on the budget card. The policy setting for usage without a reliable price determines if those events stop work.
+
+Paperclip includes current estimates as providers report usage. Providers that report only after a run ends can cross the limit before Paperclip knows the total.
+
 ## Budget Enforcement
 
 Paperclip enforces budgets automatically:

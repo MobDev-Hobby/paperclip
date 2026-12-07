@@ -1,0 +1,2 @@
+ALTER TABLE "budget_policies" ADD COLUMN "subscription_estimate_since" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "cost_events" ADD COLUMN "estimated_subscription_cents" numeric(24, 7);

@@ -6354,6 +6354,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/budgets/policies",
   tags: ["costs"],
   summary: "Create or update a budget policy",
+  description: "Set includeSubscriptionUsage to count included subscription usage at estimated API rates. Estimates start when enabled. The budget summary reports billed usage and estimates separately.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(upsertBudgetPolicySchema),

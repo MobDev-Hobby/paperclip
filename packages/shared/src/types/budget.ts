@@ -20,6 +20,7 @@ export interface BudgetPolicy {
   warnPercent: number;
   hardStopEnabled: boolean;
   unpricedUsagePolicy: "block" | "allow";
+  subscriptionEstimateSince?: Date | null;
   notifyEnabled: boolean;
   isActive: boolean;
   createdByUserId: string | null;
@@ -40,6 +41,9 @@ export interface BudgetPolicySummary {
   reservationCents?: string;
   observedAmount: number;
   observedAmountExact?: string;
+  billedObservedCents?: string;
+  estimatedSubscriptionCents?: string;
+  unestimatedSubscriptionEventCount?: number;
   unpricedEventCount: number;
   pendingRunCount: number;
   remainingAmount: number;
@@ -47,6 +51,7 @@ export interface BudgetPolicySummary {
   warnPercent: number;
   hardStopEnabled: boolean;
   unpricedUsagePolicy: "block" | "allow";
+  subscriptionEstimateSince?: Date | null;
   notifyEnabled: boolean;
   isActive: boolean;
   status: "ok" | "warning" | "hard_stop";
@@ -97,6 +102,7 @@ export interface BudgetPolicyUpsertInput {
   warnPercent?: number;
   hardStopEnabled?: boolean;
   unpricedUsagePolicy?: "block" | "allow";
+  includeSubscriptionUsage?: boolean;
   notifyEnabled?: boolean;
   isActive?: boolean;
 }

@@ -8,7 +8,7 @@ import { z } from "zod";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, runUsageReceipts, costEvents, costAdjustments, type Db } from "@paperclipai/db";
 import type { AdapterExecutionResult, AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
-import { centsToUnits, compareCents, normalizeCents, pricingProvenanceSchema, usdToUnits, unitsToCents } from "@paperclipai/shared";
+import { addCents, centsToUnits, compareCents, normalizeCents, pricingProvenanceSchema, usdToUnits, unitsToCents } from "@paperclipai/shared";
 import { idleAccountingSpoolPath, registerIdleSpoolDirectory } from "./idle-local-work.js";
 import { conflict, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -22,6 +22,7 @@ import { applyCostCorrectionInTransaction } from "./accounting-corrections.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
 import { createCostEventInTransaction } from "./costs.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
+import { estimateSubscriptionReceiptCents } from "./subscription-usage-pricing.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 
 const token = z.number().int().nonnegative().max(2_147_483_647);
@@ -54,6 +55,9 @@ const envelopeSchema = z.object({
   liveCostCents: z.string().max(160).refine(value => {
     try { return compareCents(value, 0) >= 0; } catch { return false; }
   }, "Invalid live cost").transform(normalizeCents).nullable().optional(),
+  estimatedSubscriptionCents: z.string().max(160).refine(value => {
+    try { return compareCents(value, 0) >= 0; } catch { return false; }
+  }, "Invalid subscription estimate").transform(normalizeCents).nullable().optional(),
   // Set when another run's Runner stream reported this run's late usage. The
   // receipt's usage and cost are then an increment, not a run total.
   lateDelta: z.object({ attribution: z.enum(["exact", "inferred"]), reportedByRunId: z.string().uuid() }).optional(),
@@ -208,6 +212,8 @@ export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceipt
     : liveRunUsageCostCents({ ...receipt, billingType } as AdapterUsageCheckpoint);
   const observedCost = reportedCost === null ? previousCost
     : !receipt.complete && previousCost !== null && compareCents(previousCost, reportedCost) > 0 ? previousCost : reportedCost;
+  const estimatedSubscriptionCents = envelope.estimatedSubscriptionCents !== undefined ? envelope.estimatedSubscriptionCents
+    : estimateSubscriptionReceiptCents({ ...receipt, billingType });
   // Running checkpoints cannot settle yet. Their terminal transition owns
   // the accounting wake; only a late receipt needs to reactivate that worker.
   if (!["queued", "running"].includes(run.status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, envelope.companyId);
@@ -221,7 +227,7 @@ export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceipt
       accountingReceiptReady: previous.accountingCaptureFailed !== true && receipt.complete && receipt.usageBasis !== "session_cumulative", accountingReceiptId: envelope.id,
       accountingReceiptSequence: envelope.sequence, accountingReceiptReceivedAt: envelope.receivedAt,
       costStatus: receipt.costStatus ?? null,
-      budgetExposure: { sourceId: envelope.sourceId, sequence: envelope.sequence, costCents: observedCost },
+      budgetExposure: { sourceId: envelope.sourceId, sequence: envelope.sequence, costCents: observedCost, estimatedSubscriptionCents },
       pricingProvenance: receipt.pricingProvenance ?? { source: receipt.costUsd != null || receipt.costUsdExact != null ? "provider_reported" : "unknown", version: "accounting-receipt/v1" },
     },
   }).where(and(eq(heartbeatRuns.id, run.id), isNull(heartbeatRuns.costAccountedAt)));
@@ -236,7 +242,7 @@ const receiptTokenKeys = ["inputTokens", "cachedInputTokens", "outputTokens"] as
 function lateDeltaTotals(usage: Record<string, unknown>) {
   const saved = (usage.accountingLateDeltas ?? {}) as Record<string, unknown>;
   const count = (key: string) => typeof saved[key] === "number" ? saved[key] as number : 0;
-  return { tokens: { inputTokens: count("inputTokens"), cachedInputTokens: count("cachedInputTokens"), outputTokens: count("outputTokens") },
+  return { tokens: { inputTokens: count("inputTokens"), cachedInputTokens: count("cachedInputTokens"), outputTokens: count("outputTokens"), cacheWriteTokens: count("cacheWriteTokens") },
     units: typeof saved.units === "string" ? BigInt(saved.units) : 0n };
 }
 
@@ -269,20 +275,28 @@ function lateUsageGrowth(previous: Record<string, unknown>, late: UsageReceiptEn
   const acceptedUnits = moneyValue(previous.cacheAdjustedCostUsd) ?? moneyValue(previous.costUsdExact) ?? moneyValue(previous.costUsd);
   const reportedUnits = moneyValue(receipt.cacheAdjustedCostUsd) ?? moneyValue(receipt.costUsdExact) ?? moneyValue(receipt.costUsd);
   const subscription = billingType === "subscription_included";
+  const cacheWrites = receipt.usage.cacheWriteTokens;
+  const cacheWriteDelta = subscription && cacheWrites !== undefined
+    ? late.lateDelta ? cacheWrites : cacheWrites - (accepted("cacheWriteTokens") - deltas.tokens.cacheWriteTokens)
+    : undefined;
+  const cacheWriteTokens = cacheWriteDelta !== undefined && cacheWriteDelta >= 0 && cacheWriteDelta <= tokens.inputTokens
+    ? cacheWriteDelta : undefined;
   // A price correction already moved the accepted total, so measure from it.
   const correctedTotal = reconciled ? moneyValue(reconciled.cacheAdjustedCostUsd) ?? moneyValue(reconciled.costUsdExact) ?? moneyValue(reconciled.costUsd) : null;
   const units = subscription ? 0n : reportedUnits === null ? null
     : late.lateDelta ? reportedUnits : reportedUnits - (correctedTotal ?? (acceptedUnits ?? 0n) - deltas.units);
   if (units !== null && units < 0n) return null;
   const totalUnits = units === null ? acceptedUnits : (acceptedUnits ?? 0n) + units;
-  return { tokens, units, pricingProvenance: receipt.pricingProvenance, costStatus: receipt.costStatus, usage: {
+  return { tokens, units, cacheWriteTokens, pricingProvenance: receipt.pricingProvenance, costStatus: receipt.costStatus, usage: {
     inputTokens: accepted("inputTokens") + tokens.inputTokens,
     cachedInputTokens: accepted("cachedInputTokens") + tokens.cachedInputTokens,
     outputTokens: accepted("outputTokens") + tokens.outputTokens,
+    ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens: accepted("cacheWriteTokens") + cacheWriteTokens }),
     ...(late.lateDelta ? { accountingLateDeltas: {
       inputTokens: deltas.tokens.inputTokens + tokens.inputTokens,
       cachedInputTokens: deltas.tokens.cachedInputTokens + tokens.cachedInputTokens,
       outputTokens: deltas.tokens.outputTokens + tokens.outputTokens,
+      ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens: deltas.tokens.cacheWriteTokens + cacheWriteTokens }),
       units: String(deltas.units + (units ?? 0n)),
     } } : {}),
     // Keep the integrity check's receipt total equal to the run's charges.
@@ -369,7 +383,7 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db, run: typ
       costStatus, inputTokens: growth.tokens.inputTokens, cachedInputTokens: growth.tokens.cachedInputTokens,
       outputTokens: growth.tokens.outputTokens, costCents: growth.units === null ? "0" : unitsToCents(growth.units),
       occurredAt: new Date(late.receivedAt),
-    }, publications, undefined, { deferBudgetEvaluation: true });
+    }, publications, undefined, { deferBudgetEvaluation: true, cacheWriteTokens: growth.cacheWriteTokens });
     Object.assign(previous, growth.usage);
     await logActivity(tx, { companyId: run.companyId, actorType: "system", actorId: "cost_accounting", action: "cost.late_usage_posted",
       entityType: "heartbeat_run", entityId: run.id, runId: run.id, agentId: run.agentId,
@@ -699,7 +713,11 @@ export async function createRunUsageRecorder(db: Db, input: { companyId: string;
       // can be considered complete, even if a later attempt succeeded.
       receipt.complete = !captureFailed && parts.every(part => part.complete);
     }
-    const envelope: UsageReceiptEnvelope = { schema: "paperclip/accounting-receipt/v1", id: randomUUID(), ...input, sourceId, sequence: ++sequence, receivedAt: new Date().toISOString(), receipt, liveCostCents };
+    const estimates = parts.map(estimateSubscriptionReceiptCents);
+    const estimatedSubscriptionCents = estimates.every((estimate): estimate is string => estimate !== null)
+      ? addCents(...estimates) : null;
+    const envelope: UsageReceiptEnvelope = { schema: "paperclip/accounting-receipt/v1", id: randomUUID(), ...input, sourceId,
+      sequence: ++sequence, receivedAt: new Date().toISOString(), receipt, liveCostCents, estimatedSubscriptionCents };
     const file = await spoolUsageReceipt(envelope, directory);
     crashPoint("accounting.usage_receipt.after_spool_before_db");
     try {

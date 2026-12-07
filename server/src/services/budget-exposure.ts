@@ -6,6 +6,9 @@ import { withBudgetSpan } from "./budget-tracing.js";
 export interface BudgetExposure {
   ledgerCents: string;
   liveObservedCents: string;
+  billedObservedCents: string;
+  estimatedSubscriptionCents: string;
+  unestimatedSubscriptionEventCount: number;
   effectiveHeldCents: string;
   pendingTerminalRunCount: number;
   unpricedEventCount: number;
@@ -13,7 +16,8 @@ export interface BudgetExposure {
   unknownBrowserRunCount: number;
 }
 
-export type SpendPolicy = Pick<typeof budgetPolicies.$inferSelect, "companyId" | "scopeType" | "scopeId" | "windowKind" | "metric">;
+export type SpendPolicy = Pick<typeof budgetPolicies.$inferSelect, "companyId" | "scopeType" | "scopeId" | "windowKind" | "metric">
+  & Partial<Pick<typeof budgetPolicies.$inferSelect, "subscriptionEstimateSince">>;
 export type ObservedSpend = BudgetExposure & {
   windowStart: Date; windowEnd: Date; total: number; totalExact: string;
   /** Terminal runs whose accounting is unfinished. Display only: each one
@@ -69,6 +73,7 @@ const liveCost = sql`case when ${heartbeatRuns.costAccountedAt} is null and ${he
   and coalesce(${usage}->>'billingType', '') not in ('subscription_included', 'subscription')
   then case when ${hasProjection} then coalesce(${projected}, 0)
     else coalesce(${projected}, ${legacy}, 0) end else 0 end`;
+const projectedSubscriptionEstimate = normalizedNumericCents(sql`${usage}->'budgetExposure'->>'estimatedSubscriptionCents'`);
 
 /** Batched ledger, held-operation and unfinished-run aggregates. Never scans
  * agents or receipt history; each policy retains its own scope and window. */
@@ -127,6 +132,22 @@ async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): P
         and ${budgetReservations.runId} = ${heartbeatRuns.id} and ${budgetReservations.state} = 'held')`;
     ledgerPredicates.push(ledger); heldPredicates.push(held); runPredicates.push(run);
     ledgerColumns[`total${index}`] = sql`coalesce(sum(${costEvents.costCents}) filter (where ${ledger}), 0)::text`;
+    const estimateSince = policy.subscriptionEstimateSince;
+    const liveSubscriptionEstimate = estimateSince
+      ? sql`case when ${heartbeatRuns.costAccountedAt} is null and ${hasProjection}
+          and ${usage}->>'billingType' in ('subscription_included', 'subscription')
+          and coalesce(${heartbeatRuns.finishedAt}, ${now.toISOString()}::timestamptz) >= ${estimateSince.toISOString()}::timestamptz
+        then coalesce(${projectedSubscriptionEstimate}, 0) else 0 end`
+      : sql`0`;
+    const exposure = estimateSince ? sql`(${liveCost} + ${liveSubscriptionEstimate})` : liveCost;
+    if (estimateSince) {
+      const included = and(ledger, eq(costEvents.billingType, "subscription_included"), eq(costEvents.costCents, 0),
+        gte(costEvents.occurredAt, estimateSince))!;
+      ledgerColumns[`subscription${index}`] = sql`coalesce(sum(${costEvents.estimatedSubscriptionCents}) filter (where ${included}), 0)::text`;
+      ledgerColumns[`unestimatedSubscription${index}`] = sql`count(*) filter (where ${included} and ${costEvents.estimatedSubscriptionCents} is null
+        and (${costEvents.inputTokens} > 0 or ${costEvents.cachedInputTokens} > 0 or ${costEvents.outputTokens} > 0))::int`;
+      runColumns[`subscription${index}`] = sql`coalesce(sum(${liveSubscriptionEstimate}) filter (where ${run} and ${inWindow}), 0)::text`;
+    }
     // "Usage with no reliable price" means usage from a complete receipt that
     // could not be priced. These unpriced charges are not that, so they never
     // trip the blocking policy (they stay visible in Costs):
@@ -154,10 +175,10 @@ async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): P
     ledgerColumns[`unpriced${index}`] = sql`count(*) filter (where ${ledger} and ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included'
       and not ${exemptFromUnpricedBlock})::int`;
     runColumns[`live${index}`] = sql`coalesce(sum(${liveCost}) filter (where ${run} and ${inWindow}), 0)::text`;
-    runColumns[`unreserved${index}`] = sql`coalesce(sum(${liveCost}) filter (where ${run} and not ${hasReservation}), 0)::text`;
+    runColumns[`unreserved${index}`] = sql`coalesce(sum(${exposure}) filter (where ${run} and not ${hasReservation}), 0)::text`;
     // Reservations carry over UTC windows. A reservation and its running
     // observation describe one operation, so count their maximum, not both.
-    heldColumns[`held${index}`] = sql`coalesce(sum(greatest(${budgetReservations.amountCents}, ${liveCost})) filter (where ${held}), 0)::text`;
+    heldColumns[`held${index}`] = sql`coalesce(sum(greatest(${budgetReservations.amountCents}, ${exposure})) filter (where ${held}), 0)::text`;
     runColumns[`pending${index}`] = sql`count(*) filter (where ${terminal})::int`;
     // Unfinished accounting is exposure, not a gate (SPEC 11.6, invariant 3).
     // Its bounded estimate is the larger of the run's held reservation and its
@@ -187,12 +208,19 @@ async function readObservedSpends(db: Db, policies: SpendPolicy[], now: Date): P
     ({ ledger, held, runs, browser } = row);
   }
   return policies.map((_, index) => {
-    const ledgerCents = normalizeCents(String(ledger[`total${index}`] ?? 0));
-    const liveObservedCents = normalizeCents(String(runs[`live${index}`] ?? 0));
+    const billedLedgerCents = normalizeCents(String(ledger[`total${index}`] ?? 0));
+    const billedLiveCents = normalizeCents(String(runs[`live${index}`] ?? 0));
+    const subscriptionLedgerCents = String(ledger[`subscription${index}`] ?? 0);
+    const subscriptionLiveCents = String(runs[`subscription${index}`] ?? 0);
+    const ledgerCents = addCents(billedLedgerCents, subscriptionLedgerCents);
+    const liveObservedCents = addCents(billedLiveCents, subscriptionLiveCents);
     const totalExact = addCents(ledgerCents, liveObservedCents);
     const pendingRunCount = Number(runs[`pending${index}`] ?? 0);
     return { windowStart: windows[index].start, windowEnd: windows[index].end,
       ledgerCents, liveObservedCents, effectiveHeldCents: addCents(String(held[`held${index}`] ?? 0), String(runs[`unreserved${index}`] ?? 0), String(browser[`held${index}`] ?? 0)),
+      billedObservedCents: addCents(billedLedgerCents, billedLiveCents),
+      estimatedSubscriptionCents: addCents(subscriptionLedgerCents, subscriptionLiveCents),
+      unestimatedSubscriptionEventCount: Number(ledger[`unestimatedSubscription${index}`] ?? 0),
       total: Number(totalExact), totalExact, pendingRunCount, pendingTerminalRunCount: pendingRunCount,
       unpricedEventCount: Number(ledger[`unpriced${index}`] ?? 0), unknownBrowserRunCount: Number(browser[`unknown${index}`] ?? 0) };
   });

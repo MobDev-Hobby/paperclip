@@ -12,6 +12,7 @@ import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNod
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   BudgetPolicySummary,
+  BudgetPolicyUpsertInput,
   CostByAgentModel,
   CostByBiller,
   CostByProviderModel,
@@ -277,7 +278,7 @@ export function Costs({
   const policyMutation = useMutation({
     mutationFn: ({ summary, changes }: {
       summary: BudgetPolicySummary;
-      changes: Partial<Pick<BudgetPolicySummary, "amount" | "reservationCents" | "unpricedUsagePolicy">>;
+      changes: Pick<BudgetPolicyUpsertInput, "amount" | "reservationCents" | "unpricedUsagePolicy" | "includeSubscriptionUsage">;
     }) => budgetsApi.upsertPolicy(companyId, {
       scopeType: summary.scopeType,
       scopeId: summary.scopeId,
@@ -1013,6 +1014,7 @@ export function Costs({
                             summary={summary}
                             onReservationChange={(reservationCents) => policyMutation.mutate({ summary, changes: { reservationCents } })}
                             onUnpricedUsagePolicyChange={(unpricedUsagePolicy) => policyMutation.mutate({ summary, changes: { unpricedUsagePolicy } })}
+                            onIncludeSubscriptionUsageChange={(includeSubscriptionUsage) => policyMutation.mutate({ summary, changes: { includeSubscriptionUsage } })}
                             isSaving={policyMutation.isPending}
                             onSave={(amount) =>
                               policyMutation.mutate({ summary, changes: { amount } })}

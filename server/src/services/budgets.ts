@@ -243,7 +243,7 @@ function scopePauseBlock(scopeType: BudgetScopeType, scopeId: string, scope: Sco
 
 function unpricedUsageBlocks(policy: PolicyRow, observed: ObservedSpend) {
   return policy.unpricedUsagePolicy !== "allow"
-    && (observed.unpricedEventCount > 0 || observed.unknownBrowserRunCount > 0);
+    && (observed.unpricedEventCount > 0 || observed.unestimatedSubscriptionEventCount > 0 || observed.unknownBrowserRunCount > 0);
 }
 
 function shouldResolveSoftIncident(policy: PolicyRow, observed: ObservedSpend) {
@@ -508,6 +508,10 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       amount,
       observedAmount,
       observedAmountExact,
+      billedObservedCents: observed.billedObservedCents,
+      estimatedSubscriptionCents: observed.estimatedSubscriptionCents,
+      unestimatedSubscriptionEventCount: observed.unestimatedSubscriptionEventCount,
+      subscriptionEstimateSince: policy.subscriptionEstimateSince,
       reservationCents: policy.reservationCents,
       unpricedEventCount,
       pendingRunCount,
@@ -891,6 +895,8 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             hardStopEnabled: input.hardStopEnabled ?? existing.hardStopEnabled,
             notifyEnabled: input.notifyEnabled ?? existing.notifyEnabled,
             unpricedUsagePolicy: input.unpricedUsagePolicy ?? existing.unpricedUsagePolicy,
+            subscriptionEstimateSince: input.includeSubscriptionUsage === undefined ? undefined
+              : input.includeSubscriptionUsage ? sql`coalesce(${budgetPolicies.subscriptionEstimateSince}, now())` : null,
             isActive: nextIsActive,
             updatedByUserId: actorUserId,
             updatedAt: now,
@@ -913,6 +919,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             hardStopEnabled: input.hardStopEnabled ?? true,
             notifyEnabled: input.notifyEnabled ?? true,
             unpricedUsagePolicy: input.unpricedUsagePolicy ?? "block",
+            subscriptionEstimateSince: input.includeSubscriptionUsage ? now : null,
             isActive: nextIsActive,
             createdByUserId: actorUserId,
             updatedByUserId: actorUserId,
@@ -984,6 +991,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           scopeId: row.scopeId,
           amount: row.amount,
           windowKind: row.windowKind,
+          subscriptionEstimateSince: row.subscriptionEstimateSince,
         },
       });
 

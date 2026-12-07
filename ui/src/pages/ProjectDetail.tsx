@@ -3,7 +3,7 @@ import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary } from "@paperclipai/shared";
+import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type BudgetPolicyUpsertInput } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -650,12 +650,12 @@ export function ProjectDetail() {
   }, [budgetOverview?.policies, project, resolvedCompanyId, routeProjectRef]);
 
   const budgetMutation = useMutation({
-    mutationFn: (amount: number) =>
+    mutationFn: (changes: Pick<BudgetPolicyUpsertInput, "amount" | "includeSubscriptionUsage">) =>
       budgetsApi.upsertPolicy(resolvedCompanyId!, {
         scopeType: "project",
         scopeId: project?.id ?? routeProjectRef,
-        amount,
         windowKind: "lifetime",
+        ...changes,
       }),
     onSuccess: () => {
       if (!resolvedCompanyId) return;
@@ -936,11 +936,13 @@ export function ProjectDetail() {
 
       {activeTab === "budget" && resolvedCompanyId ? (
         <div className="max-w-3xl">
+          {budgetMutation.error && <p role="alert" className="text-sm text-destructive">Could not update the project budget. Try again.</p>}
           <BudgetPolicyCard
             summary={projectBudgetSummary}
             variant="plain"
             isSaving={budgetMutation.isPending}
-            onSave={(amount) => budgetMutation.mutate(amount)}
+            onSave={(amount) => budgetMutation.mutate({ amount })}
+            onIncludeSubscriptionUsageChange={projectBudgetSummary.policyId ? (includeSubscriptionUsage) => budgetMutation.mutate({ includeSubscriptionUsage }) : undefined}
           />
         </div>
       ) : null}
